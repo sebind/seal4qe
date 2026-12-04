@@ -3,6 +3,8 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="description" content="Seal - Quantum ESPRESSO Studio: 3D crystal structure visualizer, QE input generator, MPI runner, and live local project output tracker." />
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230D9488'/%3E%3Ctext x='32' y='44' font-family='sans-serif' font-size='38' font-weight='800' text-anchor='middle' fill='white'%3ES%3C/text%3E%3C/svg%3E" />
     <title>Seal - Quantum ESPRESSO Studio</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -10,6 +12,7 @@
     <script src="https://cdn.tailwindcss.com"></script>
     <script>
       tailwind.config = {
+        darkMode: 'class',
         theme: {
           extend: {
             fontFamily: {
@@ -18,12 +21,12 @@
             },
             colors: {
               primary: {
-                DEFAULT: '#F8FAFC', // Crisp Slate Light Canvas
+                DEFAULT: '#F8FAFC',
                 dark: '#F1F5F9',
                 light: '#FFFFFF',
               },
               secondary: {
-                DEFAULT: '#0D9488', // Refined Teal Accent
+                DEFAULT: '#0D9488',
                 dark: '#0F766E',
                 light: '#14B8A6',
               }
@@ -41,7 +44,6 @@
         color: #0F172A;
         font-family: 'Plus Jakarta Sans', system-ui, sans-serif;
       }
-      /* Custom scrollbar to match theme */
       .custom-scrollbar::-webkit-scrollbar { width: 6px; height: 6px; }
       .custom-scrollbar::-webkit-scrollbar-track { background: transparent; }
       .custom-scrollbar::-webkit-scrollbar-thumb { background: #CBD5E1; border-radius: 3px; }
@@ -50,6 +52,6 @@
   </head>
   <body>
     <div id="root"></div>
-    <script type="module" src="./assets/app.js?v=20261106"></script>
+    <script type="module" src="./assets/app.js?v=20261204"></script>
   </body>
 </html>

@@ -15,18 +15,30 @@ function githubPagesRootPlugin(): Plugin {
         }
         // During `vite build`, transform ./assets/app.js back to ./index.tsx so Rollup bundles index.tsx
         return html.replace(/\.\/assets\/app\.js(\?[^"']*)?/, './index.tsx');
-      }
+      },
     },
     closeBundle() {
-      // Copy compiled bundle to ./assets/app.js so GitHub Pages branch root deployment works out of the box
-      const builtBundle = path.resolve(__dirname, 'dist/assets/app.js');
+      // Sync all compiled bundles/chunks from dist/assets/ to ./assets/ so GitHub Pages root deployment works cleanly
+      const distAssetsDir = path.resolve(__dirname, 'dist/assets');
       const rootAssetsDir = path.resolve(__dirname, 'assets');
-      const rootBundle = path.resolve(rootAssetsDir, 'app.js');
-      if (fs.existsSync(builtBundle)) {
-        fs.mkdirSync(rootAssetsDir, { recursive: true });
-        fs.copyFileSync(builtBundle, rootBundle);
+      if (!fs.existsSync(distAssetsDir)) return;
+
+      fs.mkdirSync(rootAssetsDir, { recursive: true });
+      const builtFiles = fs.readdirSync(distAssetsDir);
+      const builtSet = new Set(builtFiles);
+
+      // Remove stale chunks from ./assets/
+      for (const existing of fs.readdirSync(rootAssetsDir)) {
+        if (!builtSet.has(existing)) {
+          fs.rmSync(path.join(rootAssetsDir, existing), { force: true });
+        }
       }
-    }
+
+      // Copy fresh bundles
+      for (const file of builtFiles) {
+        fs.copyFileSync(path.join(distAssetsDir, file), path.join(rootAssetsDir, file));
+      }
+    },
   };
 }
 
@@ -39,18 +51,28 @@ export default defineConfig({
   plugins: [react(), githubPagesRootPlugin()],
   build: {
     copyPublicDir: false,
-    chunkSizeWarningLimit: 2000,
+    target: 'es2022',
+    minify: 'esbuild',
+    sourcemap: false,
+    chunkSizeWarningLimit: 1200,
     rollupOptions: {
       output: {
         entryFileNames: 'assets/app.js',
         chunkFileNames: 'assets/[name].js',
-        assetFileNames: 'assets/[name].[ext]'
-      }
-    }
+        assetFileNames: 'assets/[name].[ext]',
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return;
+          if (id.includes('three') || id.includes('@react-three')) return 'vendor-three';
+          if (id.includes('jszip')) return 'vendor-jszip';
+          if (id.includes('lucide-react')) return 'vendor-icons';
+          if (id.includes('react-dom') || id.includes('/react/') || id.includes('\\react\\')) return 'vendor-react';
+        },
+      },
+    },
   },
   resolve: {
     alias: {
       '@': path.resolve(__dirname, '.'),
-    }
-  }
+    },
+  },
 });

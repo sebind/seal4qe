@@ -34,6 +34,8 @@ export interface DOSPoint {
 export interface ParsedQELogData {
   calculationType: 'scf' | 'relax' | 'vc-relax' | 'bands' | 'nscf' | 'md' | 'dos';
   converged: boolean;
+  isJobDone: boolean;
+  isRunning: boolean;
   allScfSteps: SCFStep[];
   ionicSteps: IonicStep[];
   bandStructure: ParsedBandStructure | null;
@@ -388,6 +390,8 @@ export function parseQEOutputLog(
     return {
       calculationType: (params?.control?.calculation as any) || 'scf',
       converged: false,
+      isJobDone: false,
+      isRunning: false,
       allScfSteps: [],
       ionicSteps: [],
       bandStructure: null,
@@ -421,6 +425,8 @@ export function parseQEOutputLog(
   let bandGapEV: number | undefined = undefined;
   let isMetallic = false;
   let converged = false;
+  let hasJobDone = false;
+  let hasBfgsConverged = false;
   let wallTimeSec = 0;
   let cpuTimeSec = 0;
   let hasForcesInLog = false;
@@ -485,7 +491,7 @@ export function parseQEOutputLog(
     pendingHarrisRy = null;
   };
 
-  const commitIonicStep = (convergedEnergyRy?: number) => {
+  const commitIonicStep = (convergedEnergyRy?: number, isConvergedCycle: boolean = true) => {
     if (pendingEnergyRy !== null) {
       finalizeCurrentScfIteration();
     }
@@ -526,7 +532,7 @@ export function parseQEOutputLog(
       totalEnergyEV: Number((finalEnergyRy * RY_TO_EV).toFixed(6)),
       deIonicRy: stepNum === 1 ? 0 : Number((finalEnergyRy - prevStepEnergy).toFixed(8)),
       scfAccuracyRy: stepsForThisCycle[stepsForThisCycle.length - 1].accuracy,
-      convergedScf: true,
+      convergedScf: isConvergedCycle,
       lattice: currentLattice.map((r) => [...r]),
       atoms: currentAtoms.map((a) => ({ ...a })),
       cellVolumeAng3: Number(calculateCellVolume(currentLattice).toFixed(4)),
@@ -1067,7 +1073,13 @@ export function parseQEOutputLog(
       continue;
     }
 
-    // Parse PWSCF wall/cpu time summary
+    // Parse PWSCF wall/cpu time summary & completion markers
+    if (/JOB DONE\./i.test(line)) {
+      hasJobDone = true;
+    }
+    if (/bfgs converged|End of BFGS Geometry Optimization/i.test(line)) {
+      hasBfgsConverged = true;
+    }
     const pwscfTimeMatch = line.match(/PWSCF\s*:\s*([0-9.]+)s\s*CPU\s*([0-9.]+)s\s*WALL/i);
     if (pwscfTimeMatch) {
       cpuTimeSec = parseFloat(pwscfTimeMatch[1]);
@@ -1075,9 +1087,10 @@ export function parseQEOutputLog(
     }
   }
 
-  // Flush any remaining open SCF cycle
-  if (currentScfSteps.length > 0 || pendingEnergyRy !== null) {
-    commitIonicStep();
+  // Flush any remaining open (in-progress) SCF cycle
+  const hasUnfinishedScf = currentScfSteps.length > 0 || pendingEnergyRy !== null;
+  if (hasUnfinishedScf) {
+    commitIonicStep(undefined, false);
   }
 
   // Build BandStructure if k-point eigenvalues were found in .out
@@ -1218,9 +1231,17 @@ export function parseQEOutputLog(
         }
       : null;
 
+  const isRelaxCalc = detectedCalcType === 'relax' || detectedCalcType === 'vc-relax' || detectedCalcType === 'md';
+  const isRunning = !hasJobDone && (allScfSteps.length > 0 || parsedIonicSteps.length > 0 || hasUnfinishedScf);
+  const isConvergedFinal = isRelaxCalc
+    ? hasBfgsConverged || (hasJobDone && converged)
+    : converged || hasJobDone;
+
   return {
     calculationType: detectedCalcType,
-    converged: converged || parsedIonicSteps.length > 0,
+    converged: isConvergedFinal,
+    isJobDone: hasJobDone,
+    isRunning,
     allScfSteps,
     ionicSteps: parsedIonicSteps,
     bandStructure,

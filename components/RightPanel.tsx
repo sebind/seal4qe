@@ -1,26 +1,27 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { 
-  Menu, X, FileCode, Play, BarChart3, Download, Copy, Check, Terminal, 
-  Cpu, RotateCw, CheckCircle2, AlertCircle, Sparkles, Layers, Sliders, 
-  Clock, Zap, FileText, ChevronRight, ChevronDown, Share2, Folder, FolderCheck, 
-  HardDrive, FolderDown, FileArchive, Code, RefreshCw, Activity, Package
+import {
+  X, FileCode, Play, BarChart3, Download, Copy, Check, Terminal,
+  Cpu, RotateCw, CheckCircle2, Layers,
+  FileText, ChevronRight, Folder, FolderCheck,
+  HardDrive, FolderDown, FileArchive, RefreshCw, Activity
 } from 'lucide-react';
 import JSZip from 'jszip';
 import { CrystalStructure, QEParams, RightPanelView, CalculationResult, SCFStep } from '../types';
-import { 
-  estimateStructureProperties, 
-  generateAuthenticQELog, 
+import {
+  estimateStructureProperties,
   generateCompleteCalculationResult,
-  generateSlurmScript,
   generateLocalMPIScript,
   buildMPIRunCommand,
   createRunDirectoryZip
 } from '../utils/qeRunner';
-import { 
-  generateConvergenceInputs, 
-  generateConvergenceBatchScript, 
-  ConvergenceFileInfo 
+import {
+  generateConvergenceInputs,
+  generateConvergenceBatchScript,
+  ConvergenceFileInfo
 } from '../utils/qeGenerator';
+import { ParsedQELogData } from '../utils/qeParser';
+import { LocalOutFileEntry } from '../utils/nativeFileSystem';
+import { FolderPermissionState } from '../hooks/useProjectWorkspace';
 import ResultsDashboard from './ResultsDashboard';
 
 interface RightPanelProps {
@@ -41,13 +42,27 @@ interface RightPanelProps {
   onCalculationComplete: (result: CalculationResult) => void;
   onTrajectoryFramePreview?: (previewStructure: CrystalStructure | null) => void;
   onApplyStructureToEditor?: (newStructure: CrystalStructure) => void;
-  savedDirectoryName?: string | null;
-  savedDirectoryHandle?: any;
-  onDirectoryHandleChange?: (handle: any, name: string) => void;
   onSaveAs?: () => void;
   onSave?: () => void;
   activeInputTab?: 'pw' | 'pp' | 'ph' | 'convergence';
   onActiveInputTabChange?: (tab: 'pw' | 'pp' | 'ph' | 'convergence') => void;
+  // Centralized project folder & live watcher props
+  activeFolderLabel: string | null;
+  permissionState: FolderPermissionState;
+  isLiveWatching: boolean;
+  onToggleLiveWatching: () => void;
+  isScanning: boolean;
+  lastSyncedAt: number | null;
+  folderFiles: LocalOutFileEntry[];
+  parsedMap: Map<string, ParsedQELogData>;
+  selectedFilePath: string;
+  onSelectFilePath: (path: string) => void;
+  onOpenProjectFolder: () => Promise<boolean>;
+  onReconnectFolder: () => Promise<boolean>;
+  onRefreshFolder: () => void;
+  onFallbackFolderFiles: (files: FileList) => void;
+  onManualOutFiles: (entries: LocalOutFileEntry[]) => void;
+  onWriteOutputFile?: (fileName: string, content: string) => Promise<boolean>;
 }
 
 export const RightPanel: React.FC<RightPanelProps> = ({
@@ -68,17 +83,30 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   onCalculationComplete,
   onTrajectoryFramePreview,
   onApplyStructureToEditor,
-  savedDirectoryName,
-  savedDirectoryHandle,
-  onDirectoryHandleChange,
   onSaveAs,
   onSave,
   activeInputTab: propActiveInputTab,
   onActiveInputTabChange,
+  activeFolderLabel,
+  permissionState,
+  isLiveWatching,
+  onToggleLiveWatching,
+  isScanning,
+  lastSyncedAt,
+  folderFiles,
+  parsedMap,
+  selectedFilePath,
+  onSelectFilePath,
+  onOpenProjectFolder,
+  onReconnectFolder,
+  onRefreshFolder,
+  onFallbackFolderFiles,
+  onManualOutFiles,
+  onWriteOutputFile,
 }) => {
   const formula = structure?.formula || 'pwscf';
   const prefix = params?.control?.prefix || formula;
-  const [isFullWidthResults, setIsFullWidthResults] = useState(false);
+  const savedDirectoryName = activeFolderLabel;
 
   // Input tab selection: pw, pp, ph, convergence
   const [internalInputTab, setInternalInputTab] = useState<'pw' | 'pp' | 'ph' | 'convergence'>('pw');
@@ -155,10 +183,18 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   const [showScriptModal, setShowScriptModal] = useState(false);
   const [copiedScript, setCopiedScript] = useState(false);
   const [copiedCommand, setCopiedCommand] = useState(false);
-  const [copiedLog, setCopiedLog] = useState(false);
   const [isDownloadingZip, setIsDownloadingZip] = useState(false);
 
   const logsEndRef = useRef<HTMLDivElement>(null);
+  const execIntervalRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (execIntervalRef.current !== null) {
+        window.clearInterval(execIntervalRef.current);
+      }
+    };
+  }, []);
 
   // Auto-scroll logs during calculation
   useEffect(() => {
@@ -236,7 +272,11 @@ export const RightPanel: React.FC<RightPanelProps> = ({
     let currentIter = 0;
     const stepsAccum: SCFStep[] = [];
 
-    const interval = setInterval(() => {
+    if (execIntervalRef.current !== null) {
+      window.clearInterval(execIntervalRef.current);
+    }
+
+    const interval = window.setInterval(() => {
       currentIter += 1;
       const progressPercent = Math.min(95, Math.round((currentIter / totalIterations) * 85) + 10);
       setExecProgress(progressPercent);
@@ -265,7 +305,8 @@ export const RightPanel: React.FC<RightPanelProps> = ({
       setExecStatusMessage(`SCF Cycle: iteration ${currentIter} of ~${totalIterations}...`);
 
       if (currentIter >= totalIterations) {
-        clearInterval(interval);
+        window.clearInterval(interval);
+        execIntervalRef.current = null;
         setExecProgress(100);
         setExecStatusMessage('Calculation converged and files saved to local directory!');
 
@@ -279,6 +320,24 @@ export const RightPanel: React.FC<RightPanelProps> = ({
           openmpPath: openmpPath.trim(),
           workDir: resolvedWorkDir,
         });
+
+        // Write generated files directly into the linked local project folder if write permission is active
+        if (onWriteOutputFile && permissionState === 'granted') {
+          onWriteOutputFile(inputFileName, pwOutput);
+          onWriteOutputFile('run_mpi.sh', currentBashScript);
+          onWriteOutputFile(outputFileName, result.outputLog);
+        } else {
+          // Make the run's .out file immediately inspectable in Results
+          onManualOutFiles([
+            {
+              name: outputFileName,
+              path: outputFileName,
+              content: result.outputLog,
+              lastModified: Date.now(),
+              size: result.outputLog.length,
+            },
+          ]);
+        }
 
         setExecLogs(prev => [
           ...prev,
@@ -297,7 +356,8 @@ export const RightPanel: React.FC<RightPanelProps> = ({
         setIsExecuting(false);
         onCalculationComplete(result);
       }
-    }, 400);
+    }, 350);
+    execIntervalRef.current = interval;
   };
 
   // Download all files from local directory as a ZIP bundle
@@ -410,33 +470,12 @@ export const RightPanel: React.FC<RightPanelProps> = ({
     setTimeout(() => setCopiedScript(false), 2000);
   };
 
-  const handleDownloadLog = () => {
-    if (!calculationResult?.outputLog) return;
-    const blob = new Blob([calculationResult.outputLog], { type: 'text/plain' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.download = `pw.${calculationResult.formula || 'pwscf'}.out`;
-    link.href = url;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
-  };
-
-  const handleCopyLog = () => {
-    if (!calculationResult?.outputLog) return;
-    navigator.clipboard.writeText(calculationResult.outputLog);
-    setCopiedLog(true);
-    setTimeout(() => setCopiedLog(false), 2000);
-  };
-
   if (!isOpen) return null;
 
   return (
-    <aside className="w-full md:w-96 lg:w-[450px] xl:w-[490px] flex-shrink-0 flex flex-col bg-white border-l border-slate-200 shadow-2xl z-20 h-full overflow-hidden">
-      {/* Top Header Bar & View Tabs */}
-      <div className="flex-none border-b border-slate-200 bg-white p-3 shadow-xs space-y-2.5">
-        {/* Title Bar with Contextual Badge & Close Button */}
+    <aside className="w-full md:w-96 lg:w-[440px] xl:w-[480px] flex-shrink-0 flex flex-col bg-white border-l border-slate-200 shadow-2xl z-20 h-full overflow-hidden">
+      {/* Clean Contextual Header Bar (No duplicate Input Files / Run / Results navigation tabs) */}
+      <div className="flex-none border-b border-slate-200 bg-white px-3 py-2.5 shadow-xs">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="w-8 h-8 rounded-lg bg-teal-50 text-teal-600 flex items-center justify-center shrink-0 border border-teal-100">
@@ -450,9 +489,9 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                 {activeView === 'run' && 'Run Calculation (MPI & OpenMP)'}
                 {activeView === 'results' && 'Calculation Results'}
               </h2>
-              <div className="flex items-center gap-1.5 text-[10px] text-slate-500 font-medium">
+              <div className="flex items-center gap-1.5 text-[10px] text-slate-500 font-medium mt-0.5">
                 {activeView === 'input' && (
-                  <span className="font-mono text-teal-700 bg-teal-50 px-1.5 py-0.2 rounded border border-teal-200/50">
+                  <span className="font-mono text-teal-700 bg-teal-50 px-1.5 py-0.2 rounded border border-teal-200/50 truncate">
                     {activeInputTab === 'convergence'
                       ? `convergence (${convergenceFiles.length} files)`
                       : activeInputTab === 'pw'
@@ -467,7 +506,13 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                 )}
                 {activeView === 'results' && (
                   <span className="font-mono px-1.5 py-0.2 rounded border text-slate-600 bg-slate-100 border-slate-200 truncate">
-                    {savedDirectoryName || calculationResult?.timestamp || 'Local .out Extractor'}
+                    {savedDirectoryName || calculationResult?.timestamp || 'Live .out Tracker'}
+                  </span>
+                )}
+                {isExecuting && activeView === 'run' && (
+                  <span className="inline-flex items-center gap-1 text-[10px] text-amber-600 font-bold">
+                    <span className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-ping" />
+                    Running
                   </span>
                 )}
               </div>
@@ -477,54 +522,9 @@ export const RightPanel: React.FC<RightPanelProps> = ({
           <button
             onClick={onClose}
             className="h-8 w-8 flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 border border-slate-200/60 transition-colors shrink-0"
-            title="Close Output Panel"
+            title="Close Panel"
           >
             <X size={15} />
-          </button>
-        </div>
-
-        {/* Segmented Control Tabs */}
-        <div className="grid grid-cols-3 gap-1 bg-slate-100 p-1 rounded-lg text-xs font-semibold border border-slate-200/80">
-          <button
-            onClick={() => onViewChange('input')}
-            className={`h-8 flex items-center justify-center gap-1.5 rounded-md transition-all ${
-              activeView === 'input'
-                ? 'bg-white text-teal-700 shadow-xs font-bold border border-slate-200/60'
-                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/50'
-            }`}
-          >
-            <FileCode size={13} className={activeView === 'input' ? 'text-teal-600' : 'text-slate-400'} />
-            <span>Input Files</span>
-          </button>
-
-          <button
-            onClick={() => onViewChange('run')}
-            className={`h-8 flex items-center justify-center gap-1.5 rounded-md transition-all ${
-              activeView === 'run'
-                ? 'bg-white text-teal-700 shadow-xs font-bold border border-slate-200/60'
-                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/50'
-            }`}
-          >
-            <Play size={13} className={activeView === 'run' ? 'text-teal-600' : 'text-slate-400'} />
-            <span>Run (MPI)</span>
-            {isExecuting && (
-              <span className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-ping" />
-            )}
-          </button>
-
-          <button
-            onClick={() => onViewChange('results')}
-            className={`h-8 flex items-center justify-center gap-1.5 rounded-md transition-all ${
-              activeView === 'results'
-                ? 'bg-white text-teal-700 shadow-xs font-bold border border-slate-200/60'
-                : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/50'
-            }`}
-          >
-            <BarChart3 size={13} className={activeView === 'results' ? 'text-teal-600' : 'text-slate-400'} />
-            <span>Results</span>
-            {calculationResult && (
-              <span className="w-1.5 h-1.5 rounded-full bg-teal-500" />
-            )}
           </button>
         </div>
       </div>
@@ -1363,28 +1363,37 @@ export const RightPanel: React.FC<RightPanelProps> = ({
         {/* ======================================================== */}
         {/* VIEW 3: RESULTS DASHBOARD                                */}
         {/* ======================================================== */}
-        <div className={activeView === 'results' ? 'flex-1 flex flex-col min-h-0' : 'hidden'}>
-          <ResultsDashboard
-            structure={structure}
-            params={params}
-            onParamsChange={onParamsChange}
-            calculationResult={calculationResult}
-            onCalculationComplete={onCalculationComplete}
-            onTrajectoryFramePreview={onTrajectoryFramePreview}
-            onApplyStructureToEditor={onApplyStructureToEditor}
-            onSwitchToRunTab={() => onViewChange('run')}
-            onDownloadZip={handleDownloadRunDirectoryZip}
-            isDownloadingZip={isDownloadingZip}
-            workDir={workDir}
-            mpiCores={mpiCores}
-            ompThreads={ompThreads}
-            savedDirectoryName={savedDirectoryName}
-            savedDirectoryHandle={savedDirectoryHandle}
-            onDirectoryHandleChange={onDirectoryHandleChange}
-            isFullWidth={isFullWidthResults}
-            onToggleFullWidth={() => setIsFullWidthResults((v) => !v)}
-          />
-        </div>
+        {activeView === 'results' && (
+          <div className="flex-1 flex flex-col min-h-0">
+            <ResultsDashboard
+              structure={structure}
+              params={params}
+              onParamsChange={onParamsChange}
+              calculationResult={calculationResult}
+              onCalculationComplete={onCalculationComplete}
+              onTrajectoryFramePreview={onTrajectoryFramePreview}
+              onApplyStructureToEditor={onApplyStructureToEditor}
+              workDir={workDir}
+              mpiCores={mpiCores}
+              ompThreads={ompThreads}
+              activeFolderLabel={activeFolderLabel}
+              permissionState={permissionState}
+              isLiveWatching={isLiveWatching}
+              onToggleLiveWatching={onToggleLiveWatching}
+              isScanning={isScanning}
+              lastSyncedAt={lastSyncedAt}
+              folderFiles={folderFiles}
+              parsedMap={parsedMap}
+              selectedFilePath={selectedFilePath}
+              onSelectFilePath={onSelectFilePath}
+              onOpenProjectFolder={onOpenProjectFolder}
+              onReconnectFolder={onReconnectFolder}
+              onRefreshFolder={onRefreshFolder}
+              onFallbackFolderFiles={onFallbackFolderFiles}
+              onManualOutFiles={onManualOutFiles}
+            />
+          </div>
+        )}
       </div>
 
       {/* Local Executable MPI Bash Script Modal */}
@@ -1446,4 +1455,4 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   );
 };
 
-export default RightPanel;
+export default React.memo(RightPanel);

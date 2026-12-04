@@ -631,4 +631,4 @@ export const ModellingPanel: React.FC<ModellingPanelProps> = ({
   );
 };
 
-export default ModellingPanel;
+export default React.memo(ModellingPanel);
