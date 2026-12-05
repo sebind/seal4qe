@@ -113,6 +113,7 @@ export interface KPoint {
   y: number;
   z: number;
   w: number;
+  label?: string;
 }
 
 export interface QEPPParams {

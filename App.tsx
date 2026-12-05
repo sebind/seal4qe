@@ -1,7 +1,8 @@
 import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
-import { CrystalStructure, QEParams, QESpecies, Atom, RightPanelView, CalculationResult } from './types';
+import { CrystalStructure, QEParams, QESpecies, Atom, KPoint, RightPanelView, CalculationResult } from './types';
 import { DEFAULT_QE_PARAMS, ELEMENT_MASSES } from './constants';
 import StructureViewer from './components/StructureViewer';
+import BrillouinZoneViewer from './components/BrillouinZoneViewer';
 import SettingsPanel from './components/SettingsPanel';
 import ModellingPanel from './components/ModellingPanel';
 import RightPanel from './components/RightPanel';
@@ -176,6 +177,7 @@ const App: React.FC = () => {
   // Responsive sidebar and mobile drawer state
   const [isLeftPanelOpen, setIsLeftPanelOpen] = useState(true);
   const [activeLeftTab, setActiveLeftTab] = useState<'settings' | 'model'>('settings');
+  const [activeCenterView, setActiveCenterView] = useState<'crystal' | 'bz'>('crystal');
   const [isRightPanelOpen, setIsRightPanelOpen] = useState(false);
   const [activeRightView, setActiveRightView] = useState<RightPanelView>('input');
   const [activeInputTab, setActiveInputTab] = useState<'pw' | 'pp' | 'ph' | 'convergence'>('pw');
@@ -503,6 +505,37 @@ const App: React.FC = () => {
     setCopiedSection(section);
     window.setTimeout(() => setCopiedSection(null), 2000);
   }, []);
+
+  // Apply selected high-symmetry k-path from the 3D Brillouin Zone (SeeK-path) studio
+  const handleApplyBandPath = useCallback(
+    (kPoints: KPoint[], switchToBands: boolean, openInputPanel = true) => {
+      if (!kPoints || kPoints.length === 0) return;
+      setParams((prev) => ({
+        ...prev,
+        control: {
+          ...prev.control,
+          ...(switchToBands ? { calculation: 'bands' as const } : {}),
+        },
+        k_points: {
+          ...prev.k_points,
+          type: 'crystal_b',
+          points: kPoints,
+        },
+      }));
+      if (openInputPanel) {
+        setActiveInputTab('pw');
+        setActiveRightView('input');
+        setIsRightPanelOpen(true);
+      }
+      const pathLabels = kPoints.map((p) => p.label).filter(Boolean).join('→');
+      showNotification({
+        message: 'Band structure k-path applied to QE Input!',
+        detail: `${switchToBands ? "calculation = 'bands', " : ''}K_POINTS crystal_b (${kPoints.length} nodes${pathLabels ? `: ${pathLabels}` : ''})`,
+        type: 'success',
+      });
+    },
+    [showNotification]
+  );
 
   const handleDownloadInput = useCallback(
     (text: string, type: string, customFilename?: string) => {
@@ -1213,22 +1246,33 @@ const App: React.FC = () => {
                 onChange={setParams}
                 structure={structure}
                 onStructureChange={handleStructureChange}
+                onOpenBrillouinZone={() => setActiveCenterView('bz')}
               />
             )}
           </div>
         )}
 
-        {/* Main Center Canvas */}
+        {/* Main Center Canvas (Real-Space Crystal 3D OR Interactive 3D Brillouin Zone / SeeK-path) */}
         <div className="flex-1 relative w-full h-full min-w-0">
-          <StructureViewer
-            structure={
-              trajectoryPreviewStructure && isRightPanelOpen && activeRightView === 'results'
-                ? trajectoryPreviewStructure
-                : structure
-            }
-            params={params}
-            onStructureChange={handleStructureChange}
-          />
+          {activeCenterView === 'bz' ? (
+            <BrillouinZoneViewer
+              structure={structure}
+              params={params}
+              onApplyBandPath={handleApplyBandPath}
+              onBackToCrystal={() => setActiveCenterView('crystal')}
+            />
+          ) : (
+            <StructureViewer
+              structure={
+                trajectoryPreviewStructure && isRightPanelOpen && activeRightView === 'results'
+                  ? trajectoryPreviewStructure
+                  : structure
+              }
+              params={params}
+              onStructureChange={handleStructureChange}
+              onOpenBrillouinZone={() => setActiveCenterView('bz')}
+            />
+          )}
         </div>
 
         {/* Desktop Right Sidebar */}
@@ -1418,6 +1462,10 @@ const App: React.FC = () => {
                 onChange={setParams}
                 structure={structure}
                 onStructureChange={handleStructureChange}
+                onOpenBrillouinZone={() => {
+                  setActiveCenterView('bz');
+                  setActiveMobileDrawer(null);
+                }}
               />
             </div>
           </div>

@@ -22,6 +22,7 @@ import {
   Lock,
   Unlock,
   Download,
+  Hexagon,
 } from 'lucide-react';
 import { HIGH_SYMMETRY_POINTS, SUGGESTED_PATHS, getPointsForPath } from '../utils/symmetryUtils';
 import {
@@ -44,6 +45,7 @@ interface SettingsPanelProps {
   onChange: (newParams: QEParams) => void;
   structure: CrystalStructure | null;
   onStructureChange: (newStructure: CrystalStructure) => void;
+  onOpenBrillouinZone?: () => void;
 }
 
 const SettingsPanel: React.FC<SettingsPanelProps> = ({
@@ -51,6 +53,7 @@ const SettingsPanel: React.FC<SettingsPanelProps> = ({
   onChange,
   structure,
   onStructureChange,
+  onOpenBrillouinZone,
 }) => {
   const [activeTab, setActiveTab] = useState<
     'structure' | 'control' | 'system' | 'electrons' | 'physics' | 'pp' | 'ph'
@@ -1412,6 +1415,18 @@ const SettingsPanel: React.FC<SettingsPanelProps> = ({
                   </select>
                 </div>
               </div>
+
+              {onOpenBrillouinZone && (
+                <button
+                  type="button"
+                  onClick={onOpenBrillouinZone}
+                  className="w-full py-2 px-2.5 rounded-lg bg-teal-50 hover:bg-teal-100 border border-teal-200 text-teal-800 text-[11px] font-bold flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                  title="Inspect the 3D First Brillouin Zone and pick high-symmetry k-points and band paths (SeeK-path)"
+                >
+                  <Hexagon size={13} className="text-teal-600 shrink-0" />
+                  <span>Open 3D Brillouin Zone &amp; SeeK-path Selector</span>
+                </button>
+              )}
 
               {params?.k_points?.type === 'automatic' ? (
                 <div className="space-y-2">

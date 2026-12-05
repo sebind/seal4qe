@@ -10,13 +10,14 @@ import {
   Layers, List, Compass, Sun, Moon, Download, Share2, Circle, Grip, Trash2,
   RefreshCw, Lock, Unlock, X, Grid3X3, ArrowUp, ArrowDown, ArrowLeft,
   ArrowRight, ZoomIn, ZoomOut, Sliders, Box, Focus, Palette, RotateCcw, PaintBucket,
-  AlertTriangle
+  AlertTriangle, Hexagon
 } from 'lucide-react';
 
 interface StructureViewerProps {
   structure: CrystalStructure | null;
   params?: QEParams;
   onStructureChange: (newStructure: CrystalStructure) => void;
+  onOpenBrillouinZone?: () => void;
 }
 
 // Covalent Radii (in Ångströms) for accurate chemical bond detection
@@ -876,7 +877,7 @@ interface ContextMenuData {
   symbol: string;
 }
 
-const StructureViewer: React.FC<StructureViewerProps> = ({ structure, params, onStructureChange }) => {
+const StructureViewer: React.FC<StructureViewerProps> = ({ structure, params, onStructureChange, onOpenBrillouinZone }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [panelWidth, setPanelWidth] = useState<number>(960);
 
@@ -924,7 +925,7 @@ const StructureViewer: React.FC<StructureViewerProps> = ({ structure, params, on
     return () => ro.disconnect();
   }, []);
 
-  const isWideToolbar = panelWidth >= 1320;
+  const isWideToolbar = panelWidth >= 1410;
   const isCompactToolbar = panelWidth < 690;
 
   const handleColorChange = useCallback((symbol: string, color: string) => {
@@ -1591,13 +1592,28 @@ const StructureViewer: React.FC<StructureViewerProps> = ({ structure, params, on
   const exportBtn = (
     <button
       onClick={handleDownload}
-      className={`${isCompactToolbar ? 'h-7 px-2' : 'h-8 px-3'} flex items-center gap-1.5 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-[11px] font-semibold shadow-xs transition-all active:scale-95 shrink-0`}
+      className={`${isCompactToolbar ? 'h-7 px-2' : 'h-8 px-3'} flex items-center gap-1.5 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-[11px] font-semibold shadow-xs transition-all active:scale-95 shrink-0 cursor-pointer`}
       title="Export High-Resolution Figure"
     >
       <Download size={13} />
       {panelWidth >= 420 && <span>Export</span>}
     </button>
   );
+
+  const bzButton = onOpenBrillouinZone ? (
+    <button
+      onClick={onOpenBrillouinZone}
+      className={`${isCompactToolbar ? 'h-7 px-2' : 'h-8 px-2.5'} flex items-center gap-1.5 rounded-lg border text-[11px] font-bold transition-all shrink-0 cursor-pointer ${
+        isDarkMode
+          ? 'bg-teal-950/70 hover:bg-teal-900/70 text-teal-300 border-teal-700/80'
+          : 'bg-teal-50 hover:bg-teal-100 text-teal-700 border-teal-300'
+      }`}
+      title="Open Interactive 3D Brillouin Zone & SeeK-path Band Structure Builder"
+    >
+      <Hexagon size={13} className="text-teal-500 shrink-0" />
+      <span>BZ / Path</span>
+    </button>
+  ) : null;
 
   return (
     <div
@@ -1615,7 +1631,7 @@ const StructureViewer: React.FC<StructureViewerProps> = ({ structure, params, on
           }`}
         >
           {isWideToolbar ? (
-            /* WIDE LAYOUT (>= 1020px): Single balanced horizontal toolbar */
+            /* WIDE LAYOUT (>= 1410px): Single balanced horizontal toolbar */
             <div className="flex items-center justify-between gap-2.5 w-full">
               {structureBadge}
               <div className="flex items-center gap-1.5 shrink-0">
@@ -1626,11 +1642,12 @@ const StructureViewer: React.FC<StructureViewerProps> = ({ structure, params, on
                 {navGroup}
                 {bondSliderGroup}
                 {styleAndResetButtons}
+                {bzButton}
                 {exportBtn}
               </div>
             </div>
           ) : !isCompactToolbar ? (
-            /* MEDIUM LAYOUT (560px - 1019px): Balanced 2-row arrangement with zero awkward wrapping */
+            /* MEDIUM LAYOUT (690px - 1409px): Balanced 2-row arrangement with zero awkward wrapping */
             <div className="flex flex-col gap-1.5 w-full">
               <div className="flex items-center justify-between gap-2">
                 {structureBadge}
@@ -1638,6 +1655,7 @@ const StructureViewer: React.FC<StructureViewerProps> = ({ structure, params, on
                   {viewModeGroup}
                   {overlayGroup}
                   {projectionBtn}
+                  {bzButton}
                   {exportBtn}
                 </div>
               </div>
@@ -1653,11 +1671,12 @@ const StructureViewer: React.FC<StructureViewerProps> = ({ structure, params, on
               </div>
             </div>
           ) : (
-            /* COMPACT LAYOUT (< 560px): Clean header row + smooth scrollable controls rail */
+            /* COMPACT LAYOUT (< 690px): Clean header row + smooth scrollable controls rail */
             <div className="flex flex-col gap-1.5 w-full">
               <div className="flex items-center justify-between gap-1.5">
                 {structureBadge}
                 <div className="flex items-center gap-1 shrink-0">
+                  {bzButton}
                   {projectionBtn}
                   <button
                     onClick={() => setIsDarkMode(v => !v)}

@@ -180,9 +180,16 @@ export function generateQEInput(structure: CrystalStructure | null, params: QEPa
   } else if (['crystal', 'tpiba', 'crystal_b', 'tpiba_b'].includes(kpType)) {
     lines.push(`K_POINTS ${kpType}`);
     const pts = k_points.points || [];
+    const isBandPath = kpType === 'crystal_b' || kpType === 'tpiba_b';
     lines.push(`  ${pts.length}`);
     pts.forEach(p => {
-      lines.push(`  ${p.x.toFixed(8)}  ${p.y.toFixed(8)}  ${p.z.toFixed(8)}  ${p.w.toFixed(1)}`);
+      const weightStr = isBandPath
+        ? String(Math.max(1, Math.round(p.w))).padStart(3)
+        : p.w.toFixed(1);
+      const labelComment = p.label ? `  ! ${p.label}` : '';
+      lines.push(
+        `  ${p.x.toFixed(8).padStart(11)}  ${p.y.toFixed(8).padStart(11)}  ${p.z.toFixed(8).padStart(11)}  ${weightStr}${labelComment}`
+      );
     });
   } else {
     lines.push(`K_POINTS ${kpType}`);
