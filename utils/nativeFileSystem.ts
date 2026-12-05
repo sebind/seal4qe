@@ -347,6 +347,19 @@ function isOutputFileName(name: string): boolean {
   return OUTPUT_EXTENSIONS.some((ext) => lower.endsWith(ext));
 }
 
+async function readBrowserFileTextSmart(file: File): Promise<string> {
+  const buf = await file.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+    return new TextDecoder('utf-16le').decode(bytes.subarray(2));
+  }
+  if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    return new TextDecoder('utf-16be').decode(bytes.subarray(2));
+  }
+  const text = new TextDecoder('utf-8').decode(bytes);
+  return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+}
+
 /**
  * Incremental scan of a local project directory (and 1st-level subdirectories) for QE output files.
  * Checks file.lastModified + file.size BEFORE reading content so continuous live polling is ultra-fast.
@@ -392,7 +405,7 @@ export async function scanOutFilesIncremental(
             if (prev && prev.lastModified === lm && prev.size === sz) {
               results.push(prev);
             } else {
-              const content = await file.text();
+              const content = await readBrowserFileTextSmart(file);
               results.push({
                 name: entry.name,
                 path: relPath,

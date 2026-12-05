@@ -13,6 +13,23 @@ function isOutputFile(name) {
   return OUTPUT_EXTENSIONS.some((ext) => lower.endsWith(ext));
 }
 
+function readTextFileSmart(fullPath) {
+  const buf = fs.readFileSync(fullPath);
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+    return buf.subarray(2).toString('utf16le');
+  }
+  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
+    const swapped = Buffer.alloc(buf.length - 2);
+    for (let i = 2; i + 1 < buf.length; i += 2) {
+      swapped[i - 2] = buf[i + 1];
+      swapped[i - 1] = buf[i];
+    }
+    return swapped.toString('utf16le');
+  }
+  const text = buf.toString('utf8');
+  return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+}
+
 function execCheck(cmd, args, timeoutMs = 4000) {
   return new Promise((resolve) => {
     try {
@@ -245,7 +262,7 @@ ipcMain.handle('seal:read-project-dir', async (_event, { dirPath }) => {
     }
     candidates.sort((a, b) => a.priority - b.priority || b.mtime - a.mtime);
     if (candidates.length > 0) {
-      const content = fs.readFileSync(candidates[0].full, 'utf8');
+      const content = readTextFileSmart(candidates[0].full);
       return { ok: true, structureFile: { name: candidates[0].name, content } };
     }
     return { ok: true };
@@ -292,7 +309,7 @@ ipcMain.handle('seal:scan-out-files', async (_event, { dirPath, knownMeta = {} }
                 unchanged: true,
               });
             } else {
-              const content = fs.readFileSync(fullPath, 'utf8');
+              const content = readTextFileSmart(fullPath);
               results.push({
                 name: ent.name,
                 path: relPath,
@@ -379,6 +396,20 @@ ipcMain.handle('seal:copy-pseudos', async (_event, { dirPath, pseudoNames = [] }
   return { copied, missing };
 });
 
+// 7b. Read a bundled pseudopotential (.UPF) file text for direct download
+ipcMain.handle('seal:read-pseudo', async (_event, { pseudoName }) => {
+  try {
+    const srcDir = getPseudoSourceDir();
+    if (!srcDir || !pseudoName) return { ok: false };
+    const safeName = path.basename(pseudoName);
+    const src = path.join(srcDir, safeName);
+    if (!fs.existsSync(src)) return { ok: false };
+    return { ok: true, content: fs.readFileSync(src, 'utf8') };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+});
+
 // 8. Execute a real Quantum ESPRESSO command via OS shell (PowerShell, CMD, WSL, or Bash)
 ipcMain.handle('seal:run-command', async (_event, options) => {
   const { command, workDir, shell: shellType = 'powershell', outputFileName, env = {} } = options || {};
@@ -417,8 +448,8 @@ ipcMain.handle('seal:run-command', async (_event, options) => {
     args = ['-lc', command.trim()];
   }
 
-  // Optional mirrored output file stream (only if command does NOT already redirect > *.out)
-  const hasRedirection = />\s*\S+/.test(command);
+  // Optional mirrored output file stream (only if command does NOT already redirect/write output file)
+  const hasRedirection = />\s*\S+|Tee-Object|Out-File|\|\s*tee\b/i.test(command);
   let outStream = null;
   let outputFilePath = undefined;
   if (outputFileName) {

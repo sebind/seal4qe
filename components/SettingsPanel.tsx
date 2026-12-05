@@ -36,6 +36,7 @@ import {
   getDefaultPseudopotential,
   describePseudopotential,
 } from '../utils/pseudopotentials';
+import { getDesktopAPI } from '../utils/desktopBridge';
 import PeriodicTableModal from './PeriodicTableModal';
 
 interface SettingsPanelProps {
@@ -850,15 +851,44 @@ const SettingsPanel: React.FC<SettingsPanelProps> = ({
                               </div>
 
                               {isInLibrary && (
-                                <a
-                                  href={`./public/pseudopot/${spec.pseudo}`}
-                                  download={spec.pseudo}
-                                  className="text-[10px] text-teal-700 hover:text-teal-900 font-bold flex items-center gap-0.5 hover:underline shrink-0"
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    try {
+                                      let text: string | null = null;
+                                      const desktop = getDesktopAPI();
+                                      if (desktop?.readPseudopotential) {
+                                        const res = await desktop.readPseudopotential(spec.pseudo);
+                                        if (res.ok && res.content) text = res.content;
+                                      }
+                                      if (!text) {
+                                        let resp = await fetch(`./public/pseudopot/${encodeURIComponent(spec.pseudo)}`);
+                                        if (!resp.ok) {
+                                          resp = await fetch(`./pseudopot/${encodeURIComponent(spec.pseudo)}`);
+                                        }
+                                        if (resp.ok) text = await resp.text();
+                                      }
+                                      if (text) {
+                                        const blob = new Blob([text], { type: 'text/plain' });
+                                        const url = URL.createObjectURL(blob);
+                                        const link = document.createElement('a');
+                                        link.download = spec.pseudo;
+                                        link.href = url;
+                                        document.body.appendChild(link);
+                                        link.click();
+                                        document.body.removeChild(link);
+                                        URL.revokeObjectURL(url);
+                                      }
+                                    } catch (err) {
+                                      console.warn('Failed to download UPF:', err);
+                                    }
+                                  }}
+                                  className="text-[10px] text-teal-700 hover:text-teal-900 font-bold flex items-center gap-0.5 hover:underline shrink-0 cursor-pointer"
                                   title={`Download ${spec.pseudo} from library`}
                                 >
                                   <Download size={10} />
                                   <span>.UPF</span>
-                                </a>
+                                </button>
                               )}
                             </div>
 

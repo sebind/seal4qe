@@ -63,7 +63,7 @@ const KNOWN_BAND_GAPS: Record<string, { gap: number; isMetallic: boolean }> = {
   cu: { gap: 0.0, isMetallic: true },
 };
 
-export function estimateStructureProperties(structure: CrystalStructure | null, calculationType: string = 'scf') {
+export function estimateStructureProperties(structure: CrystalStructure | null, _calculationType: string = 'scf') {
   const atoms = structure?.atoms || [];
   const formula = (structure?.formula || 'pwscf').toLowerCase();
   

@@ -167,6 +167,7 @@ function calculateFormula(atoms: Atom[]): string {
 
 const App: React.FC = () => {
   const [structure, setStructure] = useState<CrystalStructure | null>(null);
+  const [selectedPreset, setSelectedPreset] = useState<string>('si');
   const [params, setParams] = useState<QEParams>(DEFAULT_QE_PARAMS);
   const [isLoading, setIsLoading] = useState(false);
   const [copiedSection, setCopiedSection] = useState<string | null>(null);
@@ -302,6 +303,7 @@ const App: React.FC = () => {
           handleStructureChange(loaded.structure);
         }
         setCalculationResult(null);
+        setSelectedPreset('custom');
         showNotification({
           message: `Loaded project "${project.name}"`,
           detail: loaded.sourceFile ? `Restored from ${loaded.sourceFile}` : undefined,
@@ -342,6 +344,7 @@ const App: React.FC = () => {
   const loadPresetStructure = useCallback((presetKey: string) => {
     const preset = PRESET_STRUCTURES[presetKey];
     if (!preset) return;
+    setSelectedPreset(presetKey);
     const { structure: newStruct } = preset;
 
     const uniqueSymbols = Array.from(new Set(newStruct.atoms.map((a) => a.symbol)));
@@ -484,6 +487,7 @@ const App: React.FC = () => {
         lattice_entry_mode: 'abc',
       }));
       setCalculationResult(null);
+      setSelectedPreset('custom');
     } catch (err: any) {
       console.error(err);
       setErrorMsg(err.message || 'Failed to parse file.');
@@ -694,7 +698,6 @@ const App: React.FC = () => {
     onRefreshFolder: () => workspace.scanActiveFolder({ forceFull: true }),
     onFallbackFolderFiles: workspace.loadFallbackFolderFiles,
     onManualOutFiles: workspace.addManualOutFiles,
-    onWriteOutputFile: workspace.writeOutputFileToActiveProject,
     isDesktop: workspace.isDesktop,
     onEnsureProjectSavedForRun: async (execOpts?: {
       mpiCores?: number;
@@ -805,10 +808,17 @@ const App: React.FC = () => {
               <Box size={14} className="text-teal-600 shrink-0" />
               <select
                 className="bg-transparent text-xs font-semibold text-slate-800 focus:outline-none cursor-pointer pr-1 max-w-[95px] sm:max-w-[130px] lg:max-w-[165px] xl:max-w-none"
-                onChange={(e) => loadPresetStructure(e.target.value)}
-                defaultValue="si"
+                onChange={(e) => {
+                  if (e.target.value !== 'custom') loadPresetStructure(e.target.value);
+                }}
+                value={selectedPreset}
                 aria-label="Select preset structure"
               >
+                {selectedPreset === 'custom' && (
+                  <option value="custom" disabled>
+                    Custom ({structure?.formula || 'Loaded'})
+                  </option>
+                )}
                 {Object.entries(PRESET_STRUCTURES).map(([key, item]) => (
                   <option key={key} value={key}>
                     {item.label}

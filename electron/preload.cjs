@@ -15,6 +15,8 @@ contextBridge.exposeInMainWorld('sealDesktop', {
   writeFiles: (dirPath, files) => ipcRenderer.invoke('seal:write-files', { dirPath, files }),
   copyPseudopotentials: (dirPath, pseudoNames) =>
     ipcRenderer.invoke('seal:copy-pseudos', { dirPath, pseudoNames }),
+  readPseudopotential: (pseudoName) =>
+    ipcRenderer.invoke('seal:read-pseudo', { pseudoName }),
 
   runCommand: (options) => ipcRenderer.invoke('seal:run-command', options),
   stopCommand: (runId) => ipcRenderer.invoke('seal:stop-command', { runId }),

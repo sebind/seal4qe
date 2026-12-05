@@ -26,10 +26,20 @@ jobs:
         run: npm ci
 
       - name: Type check
-        run: npx tsc --noEmit
+        run: npx tsc --noEmit --noUnusedLocals --noUnusedParameters
 
       - name: Build Windows Installer (.exe) & Portable App
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+          WIN_CSC_LINK: ''
         run: npm run desktop:build:win
+
+      - name: Verify built executables
+        shell: pwsh
+        run: |
+          $exes = Get-ChildItem -Path release -Filter "*.exe"
+          if ($exes.Count -lt 2) { throw "Expected NSIS and Portable .exe artifacts in release/" }
+          $exes | Select-Object Name, @{N='SizeMB';E={[math]::Round($_.Length/1MB,2)}} | Format-Table -AutoSize
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4

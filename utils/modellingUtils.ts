@@ -446,8 +446,6 @@ export function generateSlab(
 
   // Collect unit cell replicas to fill the surface cell volume (detM replicas)
   // Search integer grid for replicas that fall inside [0, 1) of the new basis
-  const invM = inv3x3(M);
-
   const baseAtoms: Atom[] = [];
   const searchBound = Math.ceil(Math.cbrt(detM)) + 2;
 

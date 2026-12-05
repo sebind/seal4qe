@@ -66,7 +66,6 @@ interface RightPanelProps {
   onRefreshFolder: () => void;
   onFallbackFolderFiles: (files: FileList) => void;
   onManualOutFiles: (entries: LocalOutFileEntry[]) => void;
-  onWriteOutputFile?: (fileName: string, content: string) => Promise<boolean>;
   isDesktop?: boolean;
   onEnsureProjectSavedForRun?: (execOpts?: {
     mpiCores?: number;
@@ -301,7 +300,11 @@ export const RightPanel: React.FC<RightPanelProps> = ({
         mpiExecutable === 'serial'
           ? `& ${quotedPw} -in ${inputFileName}`
           : `mpiexec -n ${mpiCores} ${quotedPw} -in ${inputFileName}`;
-      return `${envPrefix}${runner} | Tee-Object -FilePath ${outputFileName}`;
+      // In Desktop app, Electron streams clean UTF-8 stdout directly to both console & outputFileName.
+      // In external PowerShell terminal, explicitly force UTF-8 to avoid PS 5.1 UTF-16LE encoding issues.
+      return isDesktop
+        ? `${envPrefix}${runner}`
+        : `${envPrefix}${runner} | Out-File -FilePath ${outputFileName} -Encoding utf8`;
     }
 
     if (execShell === 'cmd') {
@@ -309,7 +312,9 @@ export const RightPanel: React.FC<RightPanelProps> = ({
         mpiExecutable === 'serial'
           ? `${quotedPw} -in ${inputFileName}`
           : `mpiexec -n ${mpiCores} ${quotedPw} -in ${inputFileName}`;
-      return `set OMP_NUM_THREADS=${ompThreads} && ${runner} > ${outputFileName}`;
+      return isDesktop
+        ? `set OMP_NUM_THREADS=${ompThreads} && ${runner}`
+        : `set OMP_NUM_THREADS=${ompThreads} && ${runner} > ${outputFileName}`;
     }
 
     // WSL / Linux Bash
@@ -318,8 +323,10 @@ export const RightPanel: React.FC<RightPanelProps> = ({
       mpiExecutable === 'serial'
         ? `${quotedPw} -in ${inputFileName}`
         : `${mpiExecutable} -np ${mpiCores} ${quotedPw} -in ${inputFileName}`;
-    return `OMP_NUM_THREADS=${ompThreads} ${ldExport}${runner} | tee ${outputFileName}`;
-  }, [execShell, pwPath, ompThreads, mpiExecutable, mpiCores, inputFileName, outputFileName, openmpPath]);
+    return isDesktop
+      ? `OMP_NUM_THREADS=${ompThreads} ${ldExport}${runner}`
+      : `OMP_NUM_THREADS=${ompThreads} ${ldExport}${runner} | tee ${outputFileName}`;
+  }, [execShell, pwPath, ompThreads, mpiExecutable, mpiCores, inputFileName, outputFileName, openmpPath, isDesktop]);
 
   const activeCommand = customCommandOverride ?? generatedCoreCommand;
 
@@ -362,7 +369,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   // Open the Run Command Prompt modal when clicking Execute
   const handleOpenExecutePrompt = () => {
     if (!structure || structure.atoms.length === 0) return;
-    setPromptCommand(activeCommand);
+    setPromptCommand(isDesktop ? activeCommand : copyableTerminalCommand);
     setShowRunPromptModal(true);
   };
 
@@ -1507,7 +1514,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                     Command to Execute
                   </label>
                   <button
-                    onClick={() => handleCopyCommand(isDesktop ? promptCommand : copyableTerminalCommand)}
+                    onClick={() => handleCopyCommand(promptCommand)}
                     className="text-[10px] font-bold text-teal-700 hover:text-teal-800 flex items-center gap-1 cursor-pointer"
                   >
                     {copiedCommand ? <Check size={12} /> : <Copy size={12} />}
@@ -1516,10 +1523,10 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                 </div>
                 <textarea
                   rows={3}
-                  value={isDesktop ? promptCommand : copyableTerminalCommand}
+                  value={promptCommand}
                   onChange={(e) => {
                     setPromptCommand(e.target.value);
-                    setCustomCommandOverride(e.target.value);
+                    if (isDesktop) setCustomCommandOverride(e.target.value);
                   }}
                   spellCheck={false}
                   className="w-full bg-slate-900 text-teal-300 font-mono text-xs p-3 rounded-xl border border-slate-700 focus:outline-none focus:ring-2 focus:ring-teal-500 resize-none"
@@ -1564,7 +1571,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                     <button
                       onClick={async () => {
                         if (onSave) await onSave();
-                        handleCopyCommand(copyableTerminalCommand);
+                        handleCopyCommand(promptCommand);
                       }}
                       className="py-2 px-3 bg-teal-600 hover:bg-teal-700 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
                     >

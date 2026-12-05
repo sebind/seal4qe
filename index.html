@@ -11,28 +11,30 @@
     <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
     <script src="https://cdn.tailwindcss.com"></script>
     <script>
-      tailwind.config = {
-        darkMode: 'class',
-        theme: {
-          extend: {
-            fontFamily: {
-              sans: ['"Plus Jakarta Sans"', 'system-ui', 'sans-serif'],
-              mono: ['"JetBrains Mono"', 'monospace'],
-            },
-            colors: {
-              primary: {
-                DEFAULT: '#F8FAFC',
-                dark: '#F1F5F9',
-                light: '#FFFFFF',
+      if (typeof tailwind !== 'undefined') {
+        tailwind.config = {
+          darkMode: 'class',
+          theme: {
+            extend: {
+              fontFamily: {
+                sans: ['"Plus Jakarta Sans"', 'system-ui', 'sans-serif'],
+                mono: ['"JetBrains Mono"', 'monospace'],
               },
-              secondary: {
-                DEFAULT: '#0D9488',
-                dark: '#0F766E',
-                light: '#14B8A6',
+              colors: {
+                primary: {
+                  DEFAULT: '#F8FAFC',
+                  dark: '#F1F5F9',
+                  light: '#FFFFFF',
+                },
+                secondary: {
+                  DEFAULT: '#0D9488',
+                  dark: '#0F766E',
+                  light: '#14B8A6',
+                }
               }
             }
           }
-        }
+        };
       }
     </script>
     <style>
@@ -52,6 +54,6 @@
   </head>
   <body>
     <div id="root"></div>
-    <script type="module" src="./assets/app.js?v=20261205"></script>
+    <script type="module" src="./assets/app.js?v=20261205b"></script>
   </body>
 </html>

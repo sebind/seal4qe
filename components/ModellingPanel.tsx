@@ -12,12 +12,9 @@ import {
   Layers, 
   RotateCcw, 
   Sparkles, 
-  Check, 
-  Maximize2, 
   Compass, 
   Sliders, 
-  ArrowRightLeft,
-  Minimize2
+  ArrowRightLeft
 } from 'lucide-react';
 
 interface ModellingPanelProps {

@@ -64,6 +64,7 @@ export interface SealDesktopAPI {
     dirPath: string,
     pseudoNames: string[]
   ) => Promise<{ copied: string[]; missing: string[] }>;
+  readPseudopotential?: (pseudoName: string) => Promise<{ ok: boolean; content?: string; error?: string }>;
   runCommand: (options: {
     command: string;
     workDir: string;

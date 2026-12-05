@@ -1,7 +1,7 @@
 {
   "name": "seal-quantum-espresso-studio",
   "private": true,
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Seal - Quantum ESPRESSO Studio: 3D crystal structure visualizer, QE input generator, native CLI runner, and live output tracker.",
   "author": "Dr. Sebin Devasia",
   "type": "module",
@@ -11,8 +11,8 @@
     "build": "vite build",
     "preview": "vite preview",
     "desktop:start": "npm run build && electron .",
-    "desktop:build:win": "npm run build && electron-builder --win --x64",
-    "desktop:build:dir": "npm run build && electron-builder --win --x64 --dir"
+    "desktop:build:win": "npm run build && electron-builder --win --x64 --publish never",
+    "desktop:build:dir": "npm run build && electron-builder --win --x64 --dir --publish never"
   },
   "dependencies": {
     "@react-three/drei": "^10.7.7",
@@ -34,6 +34,7 @@
   "build": {
     "appId": "com.sebind.seal4qe",
     "productName": "Seal Quantum ESPRESSO Studio",
+    "publish": null,
     "directories": {
       "output": "release"
     },
