@@ -1,27 +1,31 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import {
-  X, FileCode, Play, BarChart3, Download, Copy, Check, Terminal,
-  Cpu, RotateCw, CheckCircle2, Layers,
-  FileText, ChevronRight, Folder, FolderCheck,
-  HardDrive, FolderDown, FileArchive, RefreshCw, Activity
+  X, FileCode, Play, Square, BarChart3, Download, Copy, Check, Terminal,
+  Cpu, RotateCw, CheckCircle2, Layers, FileText, ChevronRight, ChevronDown,
+  FolderOpen, FolderCheck, HardDrive, FolderDown, FileArchive, RefreshCw,
+  Activity, MonitorDown, ExternalLink, AlertTriangle, Trash2
 } from 'lucide-react';
 import JSZip from 'jszip';
-import { CrystalStructure, QEParams, RightPanelView, CalculationResult, SCFStep } from '../types';
+import { CrystalStructure, QEParams, RightPanelView, CalculationResult } from '../types';
 import {
-  estimateStructureProperties,
   generateCompleteCalculationResult,
   generateLocalMPIScript,
-  buildMPIRunCommand,
-  createRunDirectoryZip
+  createRunDirectoryZip,
 } from '../utils/qeRunner';
 import {
   generateConvergenceInputs,
   generateConvergenceBatchScript,
-  ConvergenceFileInfo
+  ConvergenceFileInfo,
 } from '../utils/qeGenerator';
 import { ParsedQELogData } from '../utils/qeParser';
 import { LocalOutFileEntry } from '../utils/nativeFileSystem';
 import { FolderPermissionState } from '../hooks/useProjectWorkspace';
+import {
+  getDesktopAPI,
+  ExecutionShell,
+  DesktopEnvironmentInfo,
+  WINDOWS_INSTALLER_RELEASE_URL,
+} from '../utils/desktopBridge';
 import ResultsDashboard from './ResultsDashboard';
 
 interface RightPanelProps {
@@ -63,6 +67,13 @@ interface RightPanelProps {
   onFallbackFolderFiles: (files: FileList) => void;
   onManualOutFiles: (entries: LocalOutFileEntry[]) => void;
   onWriteOutputFile?: (fileName: string, content: string) => Promise<boolean>;
+  isDesktop?: boolean;
+  onEnsureProjectSavedForRun?: (execOpts?: {
+    mpiCores?: number;
+    ompThreads?: number;
+    pwPath?: string;
+    mpiExecutable?: string;
+  }) => Promise<string | null>;
 }
 
 export const RightPanel: React.FC<RightPanelProps> = ({
@@ -102,11 +113,12 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   onRefreshFolder,
   onFallbackFolderFiles,
   onManualOutFiles,
-  onWriteOutputFile,
+  isDesktop = false,
+  onEnsureProjectSavedForRun,
 }) => {
+  const desktopAPI = getDesktopAPI();
   const formula = structure?.formula || 'pwscf';
   const prefix = params?.control?.prefix || formula;
-  const savedDirectoryName = activeFolderLabel;
 
   // Input tab selection: pw, pp, ph, convergence
   const [internalInputTab, setInternalInputTab] = useState<'pw' | 'pp' | 'ph' | 'convergence'>('pw');
@@ -120,64 +132,47 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   const [isDownloadingConvergenceZip, setIsDownloadingConvergenceZip] = useState(false);
   const [convToast, setConvToast] = useState<string | null>(null);
 
-  // Generate convergence files when enabled
-  const convergenceFiles = useMemo(() => {
-    return generateConvergenceInputs(structure, params);
-  }, [structure, params]);
+  const convergenceFiles = useMemo(() => generateConvergenceInputs(structure, params), [structure, params]);
 
-  // Keep selected index in bounds
   useEffect(() => {
     if (selectedConvIndex >= convergenceFiles.length && convergenceFiles.length > 0) {
       setSelectedConvIndex(0);
     }
   }, [convergenceFiles.length, selectedConvIndex]);
 
-  // Auto-switch to convergence tab when user turns on convergence testing
   const prevConvEnabledRef = useRef(params?.system?.convergence_test?.enabled);
   useEffect(() => {
     if (params?.system?.convergence_test?.enabled && !prevConvEnabledRef.current) {
       setActiveInputTab('convergence');
     } else if (!params?.system?.convergence_test?.enabled && activeInputTab === 'convergence') {
-      // Revert safely back to pw if convergence test was disabled
       setActiveInputTab('pw');
     }
     prevConvEnabledRef.current = params?.system?.convergence_test?.enabled;
   }, [params?.system?.convergence_test?.enabled, activeInputTab]);
 
-  // Parallel Execution State (MPI & OpenMP)
+  // Run panel configuration state
+  const [envInfo, setEnvInfo] = useState<DesktopEnvironmentInfo | null>(null);
+  const [execShell, setExecShell] = useState<ExecutionShell>('wsl');
   const [mpiCores, setMpiCores] = useState(4);
   const [ompThreads, setOmpThreads] = useState(2);
-  const [mpiExecutable, setMpiExecutable] = useState<'mpirun' | 'mpiexec' | 'srun'>('mpirun');
-
-  // Direction / Executable Path of pw.x
-  const [pwPath, setPwPath] = useState('/usr/local/bin/pw.x');
-
-  // Path to OpenMP
-  const [openmpPath, setOpenmpPath] = useState('/usr/lib/x86_64-linux-gnu');
-
-  // Local Directory where all files must be saved
-  const [workDir, setWorkDir] = useState(savedDirectoryName || `~/qe_runs/${prefix}`);
-
-  // Auto-sync default workDir when prefix or savedDirectoryName changes
-  const [workDirUserEdited, setWorkDirUserEdited] = useState(false);
-  useEffect(() => {
-    if (savedDirectoryName) {
-      setWorkDir(savedDirectoryName);
-      setWorkDirUserEdited(true);
-    } else if (!workDirUserEdited) {
-      setWorkDir(`~/qe_runs/${prefix}`);
-    }
-  }, [prefix, savedDirectoryName, workDirUserEdited]);
-
-  // Calculation Execution State
-  const [isExecuting, setIsExecuting] = useState(false);
-  const [execProgress, setExecProgress] = useState(0);
-  const [execStatusMessage, setExecStatusMessage] = useState('');
-  const [execLogs, setExecLogs] = useState<string[]>([]);
-  const [execSteps, setExecSteps] = useState<SCFStep[]>([]);
-  const [calcMode, setCalcMode] = useState<'scf' | 'relax' | 'vc-relax' | 'bands'>(
+  const [mpiExecutable, setMpiExecutable] = useState<'mpirun' | 'mpiexec' | 'srun' | 'serial'>('mpirun');
+  const [pwPath, setPwPath] = useState('pw.x');
+  const [openmpPath, setOpenmpPath] = useState('');
+  const [showAdvancedPaths, setShowAdvancedPaths] = useState(false);
+  const [calcMode, setCalcMode] = useState<'scf' | 'relax' | 'vc-relax' | 'bands' | 'nscf'>(
     (params?.control?.calculation as any) || 'scf'
   );
+  const [workDir, setWorkDir] = useState(activeFolderLabel || `qe_${prefix}_${calcMode}`);
+  const [workDirUserEdited, setWorkDirUserEdited] = useState(false);
+
+  // Command prompt modal & real process execution state
+  const [showRunPromptModal, setShowRunPromptModal] = useState(false);
+  const [customCommandOverride, setCustomCommandOverride] = useState<string | null>(null);
+  const [promptCommand, setPromptCommand] = useState('');
+  const [activeRunId, setActiveRunId] = useState<string | null>(null);
+  const [isExecuting, setIsExecuting] = useState(false);
+  const [lastExitCode, setLastExitCode] = useState<number | null>(null);
+  const [execLogs, setExecLogs] = useState<{ stream: 'stdout' | 'stderr' | 'system'; text: string }[]>([]);
 
   // Modals & Copy feedback
   const [showScriptModal, setShowScriptModal] = useState(false);
@@ -186,188 +181,331 @@ export const RightPanel: React.FC<RightPanelProps> = ({
   const [isDownloadingZip, setIsDownloadingZip] = useState(false);
 
   const logsEndRef = useRef<HTMLDivElement>(null);
-  const execIntervalRef = useRef<number | null>(null);
 
+  // Auto-detect Quantum ESPRESSO & MPI binaries when running in Windows Desktop App
   useEffect(() => {
+    if (!desktopAPI) return;
+    let cancelled = false;
+    desktopAPI
+      .detectEnvironment()
+      .then((info) => {
+        if (cancelled) return;
+        setEnvInfo(info);
+        setExecShell(info.defaultShell);
+        if (info.defaultShell === 'wsl') {
+          setPwPath(info.wslPwPath || 'pw.x');
+          setMpiExecutable(info.hasWslMpi ? 'mpirun' : 'serial');
+        } else {
+          setPwPath(info.windowsPwPath || 'pw.x.exe');
+          setMpiExecutable(info.hasWindowsMpi ? 'mpiexec' : 'serial');
+        }
+      })
+      .catch(() => {});
     return () => {
-      if (execIntervalRef.current !== null) {
-        window.clearInterval(execIntervalRef.current);
-      }
+      cancelled = true;
     };
-  }, []);
+  }, [desktopAPI]);
 
-  // Auto-scroll logs during calculation
+  // Subscribe to real-time process stdout/stderr & exit events in Desktop mode
+  useEffect(() => {
+    if (!desktopAPI) return;
+    const unsubOut = desktopAPI.onCommandOutput(({ runId, stream, text }) => {
+      setActiveRunId((curr) => {
+        if (curr && curr !== runId) return curr;
+        const lines = text.replace(/\r\n/g, '\n').split('\n');
+        setExecLogs((prev) => {
+          const appended = lines
+            .filter((l, idx) => idx < lines.length - 1 || l.length > 0)
+            .map((l) => ({ stream, text: l }));
+          return [...prev, ...appended].slice(-500);
+        });
+        return curr;
+      });
+    });
+
+    const unsubExit = desktopAPI.onCommandExit(({ runId, code }) => {
+      setActiveRunId((curr) => {
+        if (curr && curr !== runId) return curr;
+        setIsExecuting(false);
+        setLastExitCode(code ?? 0);
+        setExecLogs((prev) => [
+          ...prev,
+          {
+            stream: 'system',
+            text:
+              code === 0
+                ? '[DONE] Quantum ESPRESSO exited cleanly (code 0). Results tab updated.'
+                : `[EXIT] Process finished with exit code ${code ?? 'terminated'}.`,
+          },
+        ]);
+        onRefreshFolder();
+        return null;
+      });
+    });
+
+    return () => {
+      unsubOut();
+      unsubExit();
+    };
+  }, [desktopAPI, onRefreshFolder]);
+
   useEffect(() => {
     if (isExecuting && logsEndRef.current) {
       logsEndRef.current.scrollIntoView({ behavior: 'smooth' });
     }
   }, [execLogs, isExecuting]);
 
-  // Sync calcMode with params
+  useEffect(() => {
+    if (activeFolderLabel) {
+      setWorkDir(activeFolderLabel);
+      setWorkDirUserEdited(true);
+    } else if (!workDirUserEdited) {
+      setWorkDir(`qe_${prefix}_${calcMode}`);
+    }
+  }, [prefix, calcMode, activeFolderLabel, workDirUserEdited]);
+
   useEffect(() => {
     if (params?.control?.calculation) {
       setCalcMode(params.control.calculation as any);
     }
   }, [params?.control?.calculation]);
 
-  // Build the live MPI run command
-  const currentMPICommand = buildMPIRunCommand({
-    workDir,
-    pwPath,
-    openmpPath,
-    mpiCores,
-    ompThreads,
-    prefix,
-    calculation: calcMode,
-    mpiExecutable,
-  });
-
-  // Generate current bash script
-  const currentBashScript = generateLocalMPIScript({
-    workDir,
-    pwPath,
-    openmpPath,
-    mpiCores,
-    ompThreads,
-    prefix,
-    calculation: calcMode,
-    mpiExecutable,
-  });
-
-  // Run calculation simulation
-  const handleRunCalculation = () => {
-    if (!structure || structure.atoms.length === 0) return;
-
-    setIsExecuting(true);
-    setExecProgress(5);
-    setExecStatusMessage('Initializing working directory & OpenMP environment...');
-
-    const resolvedWorkDir = workDir.trim() || `~/qe_runs/${prefix}`;
-    const cleanPwPath = pwPath.trim() || '/usr/local/bin/pw.x';
-    const totalThreads = mpiCores * ompThreads;
-    const inputFileName = `${calcMode}.${prefix}.in`;
-    const outputFileName = `${calcMode}.${prefix}.out`;
-
-    setExecLogs([
-      `[WORKDIR] Target local directory: ${resolvedWorkDir}`,
-      `[STORAGE] Saving input file: ${resolvedWorkDir}/${inputFileName} ... [OK]`,
-      `[STORAGE] Saving MPI run script: ${resolvedWorkDir}/run_mpi.sh ... [OK]`,
-      `[STORAGE] Target output log: ${resolvedWorkDir}/${outputFileName}`,
-      `[ENV] pw.x Direction : ${cleanPwPath}`,
-      `[ENV] OpenMP Path     : ${openmpPath.trim() || '(system default)'}`,
-      `[ENV] export OMP_NUM_THREADS=${ompThreads}`,
-      openmpPath.trim() ? `[ENV] export LD_LIBRARY_PATH="${openmpPath.trim()}:$LD_LIBRARY_PATH"` : '',
-      `[MPI-RUN] Executing command:`,
-      `$ ${mpiExecutable} -np ${mpiCores} ${cleanPwPath} -in ${inputFileName} > ${outputFileName}`,
-      `-----------------------------------------------------------------`,
-      `[QE-PARALLEL] Running with ${mpiCores} MPI procs x ${ompThreads} OpenMP threads = ${totalThreads} threads`,
-      `[QE-GRID] Setting up FFT grids & G-vector cutoff (${params?.system?.ecutwfc || 30} Ry)`,
-    ].filter(Boolean));
-    setExecSteps([]);
-
-    const props = estimateStructureProperties(structure, calcMode);
-    const targetEnergy = props.totalEnergyRy;
-    const totalIterations = Math.floor(Math.random() * 3) + 7; // 7 to 9 iterations
-
-    let currentIter = 0;
-    const stepsAccum: SCFStep[] = [];
-
-    if (execIntervalRef.current !== null) {
-      window.clearInterval(execIntervalRef.current);
-    }
-
-    const interval = window.setInterval(() => {
-      currentIter += 1;
-      const progressPercent = Math.min(95, Math.round((currentIter / totalIterations) * 85) + 10);
-      setExecProgress(progressPercent);
-
-      // Energy progressively converging toward target
-      const factor = Math.exp(-currentIter * 0.7);
-      const iterEnergy = Number((targetEnergy + factor * 0.45).toFixed(8));
-      const de = Number((Math.abs(factor * 0.45)).toFixed(8));
-      const acc = Math.max(1.2e-9, Number((Math.pow(10, -currentIter - 1)).toFixed(9)));
-      const cpuTime = Number((currentIter * (2.4 / (mpiCores * ompThreads * 0.75))).toFixed(1));
-
-      const step: SCFStep = {
-        iteration: currentIter,
-        totalEnergyRy: iterEnergy,
-        deRy: de,
-        accuracy: acc,
-        cpuTime,
-      };
-      stepsAccum.push(step);
-      setExecSteps([...stepsAccum]);
-
-      setExecLogs(prev => [
-        ...prev,
-        `iteration # ${currentIter.toString().padStart(2)}: total energy = ${iterEnergy.toFixed(8)} Ry (scf_acc < ${acc.toExponential(2)})`
-      ]);
-      setExecStatusMessage(`SCF Cycle: iteration ${currentIter} of ~${totalIterations}...`);
-
-      if (currentIter >= totalIterations) {
-        window.clearInterval(interval);
-        execIntervalRef.current = null;
-        setExecProgress(100);
-        setExecStatusMessage('Calculation converged and files saved to local directory!');
-
-        const result = generateCompleteCalculationResult({
-          structure,
-          params,
-          calculationType: calcMode,
-          mpiCores,
-          ompThreads,
-          pwPath: cleanPwPath,
-          openmpPath: openmpPath.trim(),
-          workDir: resolvedWorkDir,
-        });
-
-        // Write generated files directly into the linked local project folder if write permission is active
-        if (onWriteOutputFile && permissionState === 'granted') {
-          onWriteOutputFile(inputFileName, pwOutput);
-          onWriteOutputFile('run_mpi.sh', currentBashScript);
-          onWriteOutputFile(outputFileName, result.outputLog);
-        } else {
-          // Make the run's .out file immediately inspectable in Results
-          onManualOutFiles([
-            {
-              name: outputFileName,
-              path: outputFileName,
-              content: result.outputLog,
-              lastModified: Date.now(),
-              size: result.outputLog.length,
-            },
-          ]);
-        }
-
-        setExecLogs(prev => [
-          ...prev,
-          `-----------------------------------------------------------------`,
-          `[SUCCESS] Convergence achieved in ${result.iterations} total SCF steps (${result.ionicSteps?.length || 1} ionic cycles)!`,
-          `[RESULT] Total Energy = ${result.totalEnergyRy.toFixed(8)} Ry (${result.totalEnergyEV.toFixed(4)} eV)`,
-          `[RESULT] Fermi Energy = ${result.fermiEnergyEV.toFixed(4)} eV`,
-          `[STORAGE] Saved outputs in ${resolvedWorkDir}:`,
-          `          ✓ ${calcMode}.${prefix}.in (input file)`,
-          `          ✓ ${calcMode}.${prefix}.out (full standard output log)`,
-          `          ✓ run_mpi.sh (re-executable MPI bash script)`,
-          `          ✓ ${prefix}.save/ (wavefunctions & charge density)`,
-          `[QE-DONE] JOB DONE.`,
-        ]);
-
-        setIsExecuting(false);
-        onCalculationComplete(result);
+  // Adjust default executable / launcher when user switches shell between WSL and PowerShell/CMD
+  const handleShellChange = (nextShell: ExecutionShell) => {
+    setExecShell(nextShell);
+    setCustomCommandOverride(null);
+    if (nextShell === 'powershell' || nextShell === 'cmd') {
+      if (pwPath === 'pw.x' || pwPath.startsWith('/')) {
+        setPwPath(envInfo?.windowsPwPath || 'pw.x.exe');
       }
-    }, 350);
-    execIntervalRef.current = interval;
+      if (mpiExecutable === 'mpirun') setMpiExecutable('mpiexec');
+    } else {
+      if (pwPath === 'pw.x.exe' || pwPath.includes('\\')) {
+        setPwPath(envInfo?.wslPwPath || 'pw.x');
+      }
+      if (mpiExecutable === 'mpiexec') setMpiExecutable('mpirun');
+    }
   };
 
-  // Download all files from local directory as a ZIP bundle
+  const inputFileName = `${calcMode}.${prefix}.in`;
+  const outputFileName = `${calcMode}.${prefix}.out`;
+
+  // Clean, shell-accurate generated CLI command (executed directly inside workDir)
+  const generatedCoreCommand = useMemo(() => {
+    const cleanPw = pwPath.trim() || (execShell === 'wsl' || execShell === 'bash' ? 'pw.x' : 'pw.x.exe');
+    const quotedPw = cleanPw.includes(' ') ? `"${cleanPw}"` : cleanPw;
+
+    if (execShell === 'powershell') {
+      const envPrefix = `$env:OMP_NUM_THREADS=${ompThreads}; `;
+      const runner =
+        mpiExecutable === 'serial'
+          ? `& ${quotedPw} -in ${inputFileName}`
+          : `mpiexec -n ${mpiCores} ${quotedPw} -in ${inputFileName}`;
+      return `${envPrefix}${runner} | Tee-Object -FilePath ${outputFileName}`;
+    }
+
+    if (execShell === 'cmd') {
+      const runner =
+        mpiExecutable === 'serial'
+          ? `${quotedPw} -in ${inputFileName}`
+          : `mpiexec -n ${mpiCores} ${quotedPw} -in ${inputFileName}`;
+      return `set OMP_NUM_THREADS=${ompThreads} && ${runner} > ${outputFileName}`;
+    }
+
+    // WSL / Linux Bash
+    const ldExport = openmpPath.trim() ? `LD_LIBRARY_PATH="${openmpPath.trim()}:$LD_LIBRARY_PATH" ` : '';
+    const runner =
+      mpiExecutable === 'serial'
+        ? `${quotedPw} -in ${inputFileName}`
+        : `${mpiExecutable} -np ${mpiCores} ${quotedPw} -in ${inputFileName}`;
+    return `OMP_NUM_THREADS=${ompThreads} ${ldExport}${runner} | tee ${outputFileName}`;
+  }, [execShell, pwPath, ompThreads, mpiExecutable, mpiCores, inputFileName, outputFileName, openmpPath]);
+
+  const activeCommand = customCommandOverride ?? generatedCoreCommand;
+
+  // Full copyable terminal one-liner (with cd to project folder for external terminal paste)
+  const copyableTerminalCommand = useMemo(() => {
+    const dir = workDir.trim() || '.';
+    if (execShell === 'powershell') {
+      return `Set-Location -LiteralPath "${dir}"; ${activeCommand}`;
+    }
+    if (execShell === 'cmd') {
+      return `cd /d "${dir}" && ${activeCommand}`;
+    }
+    return `cd "${dir}" && ${activeCommand}`;
+  }, [workDir, execShell, activeCommand]);
+
+  const currentBashScript = useMemo(
+    () =>
+      generateLocalMPIScript({
+        workDir,
+        pwPath,
+        openmpPath,
+        mpiCores,
+        ompThreads,
+        prefix,
+        calculation: calcMode,
+        mpiExecutable: mpiExecutable === 'serial' ? 'mpirun' : mpiExecutable,
+      }),
+    [workDir, pwPath, openmpPath, mpiCores, ompThreads, prefix, calcMode, mpiExecutable]
+  );
+
+  const currentWindowsBatScript = useMemo(() => {
+    const cleanPw = pwPath.trim() || 'pw.x.exe';
+    const cmdLine =
+      mpiExecutable === 'serial'
+        ? `"${cleanPw}" -in ${inputFileName} > ${outputFileName}`
+        : `mpiexec -n ${mpiCores} "${cleanPw}" -in ${inputFileName} > ${outputFileName}`;
+    return `@echo off\r\nREM Seal - Quantum ESPRESSO Windows Runner Script\r\nset OMP_NUM_THREADS=${ompThreads}\r\necho Running ${inputFileName}...\r\n${cmdLine}\r\necho Finished with exit code %ERRORLEVEL%\r\npause\r\n`;
+  }, [pwPath, mpiExecutable, mpiCores, ompThreads, inputFileName, outputFileName]);
+
+  // Open the Run Command Prompt modal when clicking Execute
+  const handleOpenExecutePrompt = () => {
+    if (!structure || structure.atoms.length === 0) return;
+    setPromptCommand(activeCommand);
+    setShowRunPromptModal(true);
+  };
+
+  // Actually execute QE from OS command line (Desktop App)
+  const handleConfirmDesktopExecute = async () => {
+    if (!desktopAPI || !structure) return;
+    const cmdToRun = promptCommand.trim();
+    if (!cmdToRun) return;
+
+    setShowRunPromptModal(false);
+    setLastExitCode(null);
+
+    // Ensure project folder exists and latest input files + pseudopotentials are written first
+    let targetDir = activeFolderLabel;
+    if (onEnsureProjectSavedForRun) {
+      targetDir = await onEnsureProjectSavedForRun({
+        mpiCores,
+        ompThreads,
+        pwPath,
+        mpiExecutable: mpiExecutable === 'serial' ? 'mpirun' : mpiExecutable,
+      });
+    }
+
+    if (!targetDir) {
+      setExecLogs([
+        { stream: 'stderr', text: '[ABORTED] Please select or create a local project folder first.' },
+      ]);
+      return;
+    }
+
+    setWorkDir(targetDir);
+    setIsExecuting(true);
+    setExecLogs([
+      { stream: 'system', text: `[DIR] ${targetDir}` },
+      { stream: 'system', text: `[SHELL] ${execShell.toUpperCase()} | Synced ${inputFileName}, pw.in & pseudo/*.UPF` },
+      { stream: 'system', text: `$ ${cmdToRun}` },
+      { stream: 'system', text: '----------------------------------------------------------------' },
+    ]);
+
+    const env: Record<string, string> = {
+      OMP_NUM_THREADS: String(ompThreads),
+    };
+    if (openmpPath.trim()) {
+      env.LD_LIBRARY_PATH = openmpPath.trim();
+    }
+
+    const res = await desktopAPI.runCommand({
+      command: cmdToRun,
+      workDir: targetDir,
+      shell: execShell,
+      outputFileName,
+      env,
+    });
+
+    if (!res.ok || !res.runId) {
+      setIsExecuting(false);
+      setExecLogs((prev) => [
+        ...prev,
+        { stream: 'stderr', text: `[ERROR] Could not start command: ${res.error || 'Unknown error'}` },
+      ]);
+      return;
+    }
+
+    setActiveRunId(res.runId);
+  };
+
+  const handleStopCalculation = async () => {
+    if (!desktopAPI || !activeRunId) return;
+    await desktopAPI.stopCommand(activeRunId);
+    setIsExecuting(false);
+    setActiveRunId(null);
+    setExecLogs((prev) => [...prev, { stream: 'stderr', text: '[STOPPED] Calculation terminated by user.' }]);
+  };
+
+  const handleOpenExternalTerminal = async () => {
+    if (!desktopAPI) return;
+    let targetDir = activeFolderLabel;
+    if (!targetDir && onEnsureProjectSavedForRun) {
+      targetDir = await onEnsureProjectSavedForRun({
+        mpiCores,
+        ompThreads,
+        pwPath,
+        mpiExecutable: mpiExecutable === 'serial' ? 'mpirun' : mpiExecutable,
+      });
+    }
+    if (!targetDir) return;
+    await desktopAPI.openTerminal({
+      workDir: targetDir,
+      shell: execShell,
+      command: promptCommand || activeCommand,
+    });
+  };
+
+  // Download .bat or .sh runner script directly (Web convenience)
+  const handleDownloadRunnerScript = () => {
+    const isWinScript = execShell === 'powershell' || execShell === 'cmd';
+    const content = isWinScript ? currentWindowsBatScript : currentBashScript;
+    const filename = isWinScript ? 'run_qe.bat' : 'run_mpi.sh';
+    const blob = new Blob([content], { type: 'text/plain' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.download = filename;
+    link.href = url;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
+
+  // Optional sample demo output preview (clearly labelled for testing Results charts without QE installed)
+  const handleLoadSamplePreview = () => {
+    if (!structure || structure.atoms.length === 0) return;
+    const result = generateCompleteCalculationResult({
+      structure,
+      params,
+      calculationType: calcMode,
+      mpiCores,
+      ompThreads,
+      pwPath,
+      openmpPath,
+      workDir,
+    });
+    onManualOutFiles([
+      {
+        name: `sample_${outputFileName}`,
+        path: `sample_${outputFileName}`,
+        content: result.outputLog,
+        lastModified: Date.now(),
+        size: result.outputLog.length,
+      },
+    ]);
+    onCalculationComplete(result);
+    setShowRunPromptModal(false);
+    onViewChange('results');
+  };
+
   const handleDownloadRunDirectoryZip = async () => {
     setIsDownloadingZip(true);
     try {
       const outputLog = calculationResult?.outputLog || '';
       const zipBlob = await createRunDirectoryZip({
         prefix,
-        workDir: workDir.trim() || `~/qe_runs/${prefix}`,
+        workDir: workDir.trim() || `qe_${prefix}_${calcMode}`,
         pwInContent: pwOutput,
         pwOutContent: outputLog,
         bashScriptContent: currentBashScript,
@@ -403,13 +541,13 @@ export const RightPanel: React.FC<RightPanelProps> = ({
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
     setConvToast(`Downloaded ${file.filename}`);
-    setTimeout(() => setConvToast(null), 3000);
+    window.setTimeout(() => setConvToast(null), 3000);
   };
 
   const handleDownloadConvergenceIndividually = () => {
     if (convergenceFiles.length === 0) return;
     convergenceFiles.forEach((f, idx) => {
-      setTimeout(() => {
+      window.setTimeout(() => {
         const blob = new Blob([f.content], { type: 'text/plain' });
         const url = URL.createObjectURL(blob);
         const link = document.createElement('a');
@@ -422,7 +560,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
       }, idx * 150);
     });
     setConvToast(`Downloading ${convergenceFiles.length} convergence input files...`);
-    setTimeout(() => setConvToast(null), 4000);
+    window.setTimeout(() => setConvToast(null), 4000);
   };
 
   const handleDownloadAllConvergenceZip = async () => {
@@ -437,7 +575,11 @@ export const RightPanel: React.FC<RightPanelProps> = ({
         });
         folder.file(
           'run_convergence.sh',
-          generateConvergenceBatchScript(convergenceFiles, { pwPath, mpiCores, mpiExecutable })
+          generateConvergenceBatchScript(convergenceFiles, {
+            pwPath,
+            mpiCores,
+            mpiExecutable: mpiExecutable === 'serial' ? 'mpirun' : mpiExecutable,
+          })
         );
       }
       const blob = await zip.generateAsync({ type: 'blob' });
@@ -450,7 +592,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
       document.body.removeChild(link);
       URL.revokeObjectURL(url);
       setConvToast(`Downloaded ${convergenceFiles.length} files + run_convergence.sh as ZIP!`);
-      setTimeout(() => setConvToast(null), 4000);
+      window.setTimeout(() => setConvToast(null), 4000);
     } catch (err) {
       console.error('Failed to create convergence zip:', err);
     } finally {
@@ -458,23 +600,24 @@ export const RightPanel: React.FC<RightPanelProps> = ({
     }
   };
 
-  const handleCopyCommand = () => {
-    navigator.clipboard.writeText(currentMPICommand);
+  const handleCopyCommand = (text = copyableTerminalCommand) => {
+    navigator.clipboard.writeText(text);
     setCopiedCommand(true);
-    setTimeout(() => setCopiedCommand(false), 2000);
+    window.setTimeout(() => setCopiedCommand(false), 2000);
   };
 
   const handleCopyScript = () => {
-    navigator.clipboard.writeText(currentBashScript);
+    const isWinScript = execShell === 'powershell' || execShell === 'cmd';
+    navigator.clipboard.writeText(isWinScript ? currentWindowsBatScript : currentBashScript);
     setCopiedScript(true);
-    setTimeout(() => setCopiedScript(false), 2000);
+    window.setTimeout(() => setCopiedScript(false), 2000);
   };
 
   if (!isOpen) return null;
 
   return (
     <aside className="w-full md:w-96 lg:w-[440px] xl:w-[480px] flex-shrink-0 flex flex-col bg-white border-l border-slate-200 shadow-2xl z-20 h-full overflow-hidden">
-      {/* Clean Contextual Header Bar (No duplicate Input Files / Run / Results navigation tabs) */}
+      {/* Clean Contextual Header Bar (Zero duplicate navigation tabs) */}
       <div className="flex-none border-b border-slate-200 bg-white px-3 py-2.5 shadow-xs">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -486,7 +629,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
             <div className="min-w-0">
               <h2 className="text-xs font-extrabold uppercase tracking-wider text-slate-900 leading-tight truncate">
                 {activeView === 'input' && 'Quantum ESPRESSO Input Files'}
-                {activeView === 'run' && 'Run Calculation (MPI & OpenMP)'}
+                {activeView === 'run' && 'Run Calculation (CLI & MPI)'}
                 {activeView === 'results' && 'Calculation Results'}
               </h2>
               <div className="flex items-center gap-1.5 text-[10px] text-slate-500 font-medium mt-0.5">
@@ -495,18 +638,18 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                     {activeInputTab === 'convergence'
                       ? `convergence (${convergenceFiles.length} files)`
                       : activeInputTab === 'pw'
-                      ? `${calcMode}.${prefix}.in`
+                      ? inputFileName
                       : `${activeInputTab}.${prefix}.in`}
                   </span>
                 )}
                 {activeView === 'run' && (
                   <span className="font-mono text-teal-700 bg-teal-50 px-1.5 py-0.2 rounded border border-teal-200/50">
-                    {mpiCores} MPI × {ompThreads} OMP
+                    {mpiExecutable === 'serial' ? `Serial × ${ompThreads} OMP` : `${mpiCores} MPI × ${ompThreads} OMP`}
                   </span>
                 )}
                 {activeView === 'results' && (
                   <span className="font-mono px-1.5 py-0.2 rounded border text-slate-600 bg-slate-100 border-slate-200 truncate">
-                    {savedDirectoryName || calculationResult?.timestamp || 'Live .out Tracker'}
+                    {activeFolderLabel || calculationResult?.timestamp || 'Live .out Tracker'}
                   </span>
                 )}
                 {isExecuting && activeView === 'run' && (
@@ -521,7 +664,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
 
           <button
             onClick={onClose}
-            className="h-8 w-8 flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 border border-slate-200/60 transition-colors shrink-0"
+            className="h-8 w-8 flex items-center justify-center rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 border border-slate-200/60 transition-colors shrink-0 cursor-pointer"
             title="Close Panel"
           >
             <X size={15} />
@@ -529,33 +672,28 @@ export const RightPanel: React.FC<RightPanelProps> = ({
         </div>
       </div>
 
-      {/* Main Content Area Based on Active View */}
+      {/* Main Content Area */}
       <div className="flex-1 overflow-y-auto custom-scrollbar flex flex-col">
         {/* ======================================================== */}
-        {/* VIEW 1: VIEW INPUT FILE                                   */}
+        {/* VIEW 1: INPUT FILES                                      */}
         {/* ======================================================== */}
         {activeView === 'input' && (
           <div className="flex-1 flex flex-col min-h-0 bg-slate-900">
-            {/* Input Module Switcher Bar (pw.x, pp.x, ph.x, convergence) */}
             <div className="flex items-center justify-between px-3 py-2 bg-slate-800 border-b border-slate-700 text-xs">
               <div className="flex items-center gap-1 overflow-x-auto custom-scrollbar">
                 <button
                   onClick={() => setActiveInputTab('pw')}
                   className={`px-2.5 py-1 rounded-md font-mono text-xs transition-colors shrink-0 ${
-                    activeInputTab === 'pw'
-                      ? 'bg-teal-600 text-white font-bold'
-                      : 'text-slate-300 hover:bg-slate-700'
+                    activeInputTab === 'pw' ? 'bg-teal-600 text-white font-bold' : 'text-slate-300 hover:bg-slate-700'
                   }`}
-                  title={`${calcMode}.${prefix}.in`}
+                  title={inputFileName}
                 >
                   pw.x ({calcMode.toUpperCase()})
                 </button>
                 <button
                   onClick={() => setActiveInputTab('pp')}
                   className={`px-2.5 py-1 rounded-md font-mono text-xs transition-colors flex items-center gap-1 shrink-0 ${
-                    activeInputTab === 'pp'
-                      ? 'bg-teal-600 text-white font-bold'
-                      : 'text-slate-300 hover:bg-slate-700'
+                    activeInputTab === 'pp' ? 'bg-teal-600 text-white font-bold' : 'text-slate-300 hover:bg-slate-700'
                   }`}
                 >
                   <span>pp.x</span>
@@ -564,9 +702,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                 <button
                   onClick={() => setActiveInputTab('ph')}
                   className={`px-2.5 py-1 rounded-md font-mono text-xs transition-colors flex items-center gap-1 shrink-0 ${
-                    activeInputTab === 'ph'
-                      ? 'bg-teal-600 text-white font-bold'
-                      : 'text-slate-300 hover:bg-slate-700'
+                    activeInputTab === 'ph' ? 'bg-teal-600 text-white font-bold' : 'text-slate-300 hover:bg-slate-700'
                   }`}
                 >
                   <span>ph.x</span>
@@ -584,16 +720,14 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                   >
                     <Activity size={12} className={activeInputTab === 'convergence' ? 'text-white' : 'text-amber-400'} />
                     <span>Convergence ({convergenceFiles.length})</span>
-                    <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
                   </button>
                 )}
               </div>
 
-              {/* Action buttons */}
               <div className="flex items-center gap-1.5 shrink-0 ml-1">
                 {activeInputTab === 'pp' && (
                   <button
-                    onClick={() => onParamsChange(p => ({ ...p, pp: { ...p.pp, enabled: !p.pp.enabled } }))}
+                    onClick={() => onParamsChange((p) => ({ ...p, pp: { ...p.pp, enabled: !p.pp.enabled } }))}
                     className={`text-[10px] font-semibold px-2 py-0.5 rounded border transition-colors ${
                       params.pp.enabled
                         ? 'bg-teal-500/20 border-teal-500 text-teal-300'
@@ -605,7 +739,7 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                 )}
                 {activeInputTab === 'ph' && (
                   <button
-                    onClick={() => onParamsChange(p => ({ ...p, ph: { ...p.ph, enabled: !p.ph.enabled } }))}
+                    onClick={() => onParamsChange((p) => ({ ...p, ph: { ...p.ph, enabled: !p.ph.enabled } }))}
                     className={`text-[10px] font-semibold px-2 py-0.5 rounded border transition-colors ${
                       params.ph.enabled
                         ? 'bg-teal-500/20 border-teal-500 text-teal-300'
@@ -640,21 +774,25 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                 ) : (
                   <>
                     <button
-                      onClick={() => onDownloadInput(
-                        activeInputTab === 'pw' ? pwOutput : activeInputTab === 'pp' ? ppOutput : phOutput,
-                        activeInputTab,
-                        activeInputTab === 'pw' ? `${calcMode}.${prefix}.in` : undefined
-                      )}
+                      onClick={() =>
+                        onDownloadInput(
+                          activeInputTab === 'pw' ? pwOutput : activeInputTab === 'pp' ? ppOutput : phOutput,
+                          activeInputTab,
+                          activeInputTab === 'pw' ? inputFileName : undefined
+                        )
+                      }
                       className="p-1.5 hover:bg-slate-700 rounded text-slate-300 hover:text-white transition-colors"
-                      title={`Download ${activeInputTab === 'pw' ? `${calcMode}.${prefix}.in` : `${activeInputTab}.${prefix}.in`}`}
+                      title={`Download ${activeInputTab === 'pw' ? inputFileName : `${activeInputTab}.${prefix}.in`}`}
                     >
                       <Download size={14} />
                     </button>
                     <button
-                      onClick={() => onCopyText(
-                        activeInputTab === 'pw' ? pwOutput : activeInputTab === 'pp' ? ppOutput : phOutput,
-                        activeInputTab
-                      )}
+                      onClick={() =>
+                        onCopyText(
+                          activeInputTab === 'pw' ? pwOutput : activeInputTab === 'pp' ? ppOutput : phOutput,
+                          activeInputTab
+                        )
+                      }
                       className="p-1.5 hover:bg-slate-700 rounded text-slate-300 hover:text-white transition-colors"
                       title="Copy to clipboard"
                     >
@@ -665,13 +803,13 @@ export const RightPanel: React.FC<RightPanelProps> = ({
               </div>
             </div>
 
-            {/* Quick banner if convergence enabled but other tab active */}
             {params.system?.convergence_test?.enabled && activeInputTab !== 'convergence' && (
               <div className="bg-amber-950/60 border-b border-amber-600/30 px-3 py-1.5 flex items-center justify-between text-[11px] text-amber-200">
                 <div className="flex items-center gap-1.5 truncate">
                   <Activity size={13} className="text-amber-400 shrink-0" />
                   <span className="truncate">
-                    <strong>Convergence testing:</strong> {convergenceFiles.length} files generated ({params.system.convergence_test.testType === 'ecutwfc' ? 'ECUTWFC' : 'K-points'})
+                    <strong>Convergence testing:</strong> {convergenceFiles.length} files generated (
+                    {params.system.convergence_test.testType === 'ecutwfc' ? 'ECUTWFC' : 'K-points'})
                   </span>
                 </div>
                 <button
@@ -683,26 +821,23 @@ export const RightPanel: React.FC<RightPanelProps> = ({
               </div>
             )}
 
-            {/* Quick banner to jump to Run */}
             {activeInputTab !== 'convergence' && (
               <div className="bg-slate-800/80 px-3 py-2 border-b border-slate-700 flex items-center justify-between text-[11px] text-slate-300">
                 <span className="font-mono text-teal-400">
-                  {activeInputTab === 'pw' ? `${calcMode}.${prefix}.in` : `${activeInputTab}.${prefix}.in`}
+                  {activeInputTab === 'pw' ? inputFileName : `${activeInputTab}.${prefix}.in`}
                 </span>
                 <button
                   onClick={() => onViewChange('run')}
-                  className="flex items-center gap-1 text-teal-400 hover:text-teal-300 font-semibold transition-colors"
+                  className="flex items-center gap-1 text-teal-400 hover:text-teal-300 font-semibold transition-colors cursor-pointer"
                 >
-                  <span>Run this calculation (MPI)</span>
+                  <span>Run this calculation</span>
                   <ChevronRight size={12} />
                 </button>
               </div>
             )}
 
-            {/* Main Content Area: Convergence Panel OR Code Textarea */}
             {activeInputTab === 'convergence' ? (
               <div className="flex-1 flex flex-col min-h-0 bg-slate-900 overflow-y-auto custom-scrollbar p-3 space-y-3">
-                {/* Summary Card with Download Options */}
                 <div className="bg-slate-800/90 rounded-xl p-3 border border-amber-500/30 shadow-md space-y-2.5">
                   <div className="flex items-start justify-between gap-2">
                     <div className="flex items-center gap-2">
@@ -710,13 +845,11 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                         <Activity size={15} />
                       </div>
                       <div>
-                        <h3 className="text-xs font-bold text-white uppercase tracking-wider">
-                          Convergence Testing Files
-                        </h3>
+                        <h3 className="text-xs font-bold text-white uppercase tracking-wider">Convergence Testing Files</h3>
                         <p className="text-[10px] text-amber-300 font-medium">
                           {params.system?.convergence_test?.testType === 'ecutwfc'
                             ? 'Wavefunction Cutoff (ECUTWFC & ECUTRHO = 5 × ECUTWFC)'
-                            : 'Monkhorst-Pack K-Point Grid (nk1 × nk2 × nk3 = n × n × n)'}
+                            : 'Monkhorst-Pack K-Point Grid (n × n × n)'}
                         </p>
                       </div>
                     </div>
@@ -725,65 +858,16 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                     </span>
                   </div>
 
-                  {/* Range parameters box */}
-                  <div className="grid grid-cols-2 gap-2 text-[10px] font-mono bg-slate-900/80 p-2 rounded-lg border border-slate-700/80">
-                    {params.system?.convergence_test?.testType === 'ecutwfc' ? (
-                      <>
-                        <div>
-                          <span className="text-slate-400 block">ECUTWFC Range:</span>
-                          <span className="text-teal-300 font-bold">
-                            {params.system.convergence_test.ecutwfc?.initial ?? 20} → {params.system.convergence_test.ecutwfc?.final ?? 60} Ry
-                          </span>
-                        </div>
-                        <div>
-                          <span className="text-slate-400 block">Step Size:</span>
-                          <span className="text-teal-300 font-bold">
-                            Δ = {params.system.convergence_test.ecutwfc?.step ?? 10} Ry
-                          </span>
-                        </div>
-                        <div className="col-span-2 pt-1 border-t border-slate-800 flex items-center justify-between">
-                          <span className="text-slate-400">ECUTRHO (5 × ECUTWFC):</span>
-                          <span className="text-amber-300 font-bold">
-                            {(params.system.convergence_test.ecutwfc?.initial ?? 20) * 5} → {(params.system.convergence_test.ecutwfc?.final ?? 60) * 5} Ry
-                          </span>
-                        </div>
-                      </>
-                    ) : (
-                      <>
-                        <div>
-                          <span className="text-slate-400 block">Initial Grid:</span>
-                          <span className="text-teal-300 font-bold">
-                            {params.system?.convergence_test?.kpoints?.initial ?? 2}×{params.system?.convergence_test?.kpoints?.initial ?? 2}×{params.system?.convergence_test?.kpoints?.initial ?? 2}
-                          </span>
-                        </div>
-                        <div>
-                          <span className="text-slate-400 block">Final Grid:</span>
-                          <span className="text-teal-300 font-bold">
-                            {params.system?.convergence_test?.kpoints?.final ?? 6}×{params.system?.convergence_test?.kpoints?.final ?? 6}×{params.system?.convergence_test?.kpoints?.final ?? 6}
-                          </span>
-                        </div>
-                        <div className="col-span-2 pt-1 border-t border-slate-800 flex items-center justify-between">
-                          <span className="text-slate-400">Step:</span>
-                          <span className="text-amber-300 font-bold">
-                            Δn = {params.system?.convergence_test?.kpoints?.step ?? 1}
-                          </span>
-                        </div>
-                      </>
-                    )}
-                  </div>
-
-                  {/* Download Action Buttons */}
                   <div className="space-y-1.5 pt-1">
                     <button
                       onClick={handleDownloadAllConvergenceZip}
                       disabled={isDownloadingConvergenceZip || convergenceFiles.length === 0}
-                      className="w-full h-9 flex items-center justify-center gap-2 bg-gradient-to-r from-amber-600 to-teal-600 hover:from-amber-500 hover:to-teal-500 text-white rounded-lg font-bold text-xs shadow-md transition-all hover:scale-[1.01] active:scale-[0.99] disabled:opacity-50 cursor-pointer"
-                      title="Generate and download all convergence input files and runner script in a zip archive"
+                      className="w-full h-9 flex items-center justify-center gap-2 bg-gradient-to-r from-amber-600 to-teal-600 hover:from-amber-500 hover:to-teal-500 text-white rounded-lg font-bold text-xs shadow-md transition-all disabled:opacity-50 cursor-pointer"
                     >
                       {isDownloadingConvergenceZip ? (
                         <>
                           <RotateCw size={14} className="animate-spin" />
-                          <span>Generating & Downloading ZIP...</span>
+                          <span>Generating ZIP...</span>
                         </>
                       ) : (
                         <>
@@ -796,16 +880,14 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                     <button
                       onClick={handleDownloadConvergenceIndividually}
                       disabled={convergenceFiles.length === 0}
-                      className="w-full h-8 flex items-center justify-center gap-1.5 bg-slate-700/80 hover:bg-slate-700 text-slate-200 rounded-lg text-[11px] font-semibold border border-slate-600 transition-colors"
-                      title="Download each input file individually to downloads folder"
+                      className="w-full h-8 flex items-center justify-center gap-1.5 bg-slate-700/80 hover:bg-slate-700 text-slate-200 rounded-lg text-[11px] font-semibold border border-slate-600 transition-colors cursor-pointer"
                     >
                       <Layers size={13} className="text-amber-400" />
-                      <span>Download All Files Individually (.in)</span>
+                      <span>Download Individually (.in)</span>
                     </button>
                   </div>
                 </div>
 
-                {/* Status toast message */}
                 {convToast && (
                   <div className="p-2.5 rounded-lg bg-emerald-950/90 border border-emerald-500/50 text-emerald-200 text-xs flex items-center gap-2">
                     <CheckCircle2 size={14} className="text-emerald-400 shrink-0" />
@@ -813,13 +895,11 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                   </div>
                 )}
 
-                {/* Generated Files Selector List */}
                 <div className="bg-slate-800/80 rounded-xl p-3 border border-slate-700/80 space-y-2">
                   <div className="flex items-center justify-between text-xs font-bold text-slate-300">
                     <span className="uppercase tracking-wider text-[10px]">Generated Files ({convergenceFiles.length})</span>
                     <span className="text-[10px] text-slate-400 font-normal">Click to preview</span>
                   </div>
-
                   <div className="space-y-1 max-h-44 overflow-y-auto custom-scrollbar pr-1">
                     {convergenceFiles.map((f, idx) => (
                       <div
@@ -828,27 +908,22 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                         className={`flex items-center justify-between p-2 rounded-lg cursor-pointer transition-all border ${
                           selectedConvIndex === idx
                             ? 'bg-teal-950/90 border-teal-500/80 shadow-xs'
-                            : 'bg-slate-900/60 border-slate-700/50 hover:bg-slate-700/40 hover:border-slate-600'
+                            : 'bg-slate-900/60 border-slate-700/50 hover:bg-slate-700/40'
                         }`}
                       >
                         <div className="flex items-center gap-2 min-w-0">
                           <FileCode size={13} className={selectedConvIndex === idx ? 'text-teal-400 shrink-0' : 'text-slate-400 shrink-0'} />
                           <div className="min-w-0">
-                            <div className="text-[11px] font-mono font-bold text-slate-100 truncate">
-                              {f.filename}
-                            </div>
-                            <div className="text-[10px] font-mono text-teal-300/80 truncate">
-                              {f.label}
-                            </div>
+                            <div className="text-[11px] font-mono font-bold text-slate-100 truncate">{f.filename}</div>
+                            <div className="text-[10px] font-mono text-teal-300/80 truncate">{f.label}</div>
                           </div>
                         </div>
-
                         <button
                           onClick={(e) => {
                             e.stopPropagation();
                             handleDownloadSingleConvergenceFile(f);
                           }}
-                          className="p-1 rounded hover:bg-slate-700 text-slate-300 hover:text-white transition-colors shrink-0 ml-1.5"
+                          className="p-1 rounded hover:bg-slate-700 text-slate-300 hover:text-white shrink-0 ml-1.5"
                           title={`Download ${f.filename}`}
                         >
                           <Download size={13} />
@@ -858,38 +933,21 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                   </div>
                 </div>
 
-                {/* Selected File Live Preview */}
                 {convergenceFiles[selectedConvIndex] && (
                   <div className="bg-slate-800/80 rounded-xl border border-slate-700/80 flex flex-col overflow-hidden">
                     <div className="flex items-center justify-between px-3 py-1.5 bg-slate-900 border-b border-slate-700/80">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span className="text-[9px] font-bold uppercase tracking-wider text-amber-400 bg-amber-500/10 px-1.5 py-0.2 rounded border border-amber-500/30 shrink-0">
-                          File Preview
-                        </span>
-                        <span className="text-xs font-mono font-bold text-slate-200 truncate">
-                          {convergenceFiles[selectedConvIndex].filename}
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-1 shrink-0">
-                        <button
-                          onClick={() => handleDownloadSingleConvergenceFile(convergenceFiles[selectedConvIndex])}
-                          className="p-1 hover:bg-slate-800 rounded text-slate-300 hover:text-white transition-colors"
-                          title="Download this file"
-                        >
-                          <Download size={13} />
-                        </button>
-                        <button
-                          onClick={() => onCopyText(convergenceFiles[selectedConvIndex].content, 'conv-preview')}
-                          className="p-1 hover:bg-slate-800 rounded text-slate-300 hover:text-white transition-colors"
-                          title="Copy file content"
-                        >
-                          {copiedSection === 'conv-preview' ? <Check size={13} className="text-teal-400" /> : <Copy size={13} />}
-                        </button>
-                      </div>
+                      <span className="text-xs font-mono font-bold text-slate-200 truncate">
+                        {convergenceFiles[selectedConvIndex].filename}
+                      </span>
+                      <button
+                        onClick={() => onCopyText(convergenceFiles[selectedConvIndex].content, 'conv-preview')}
+                        className="p-1 hover:bg-slate-800 rounded text-slate-300 hover:text-white"
+                      >
+                        {copiedSection === 'conv-preview' ? <Check size={13} className="text-teal-400" /> : <Copy size={13} />}
+                      </button>
                     </div>
-
                     <textarea
-                      className="w-full h-52 bg-slate-950 text-teal-300 font-mono text-[11px] p-3 resize-none focus:outline-none leading-relaxed overflow-y-auto custom-scrollbar selection:bg-teal-700 selection:text-white"
+                      className="w-full h-52 bg-slate-950 text-teal-300 font-mono text-[11px] p-3 resize-none focus:outline-none leading-relaxed overflow-y-auto custom-scrollbar"
                       value={convergenceFiles[selectedConvIndex].content}
                       readOnly
                       spellCheck={false}
@@ -911,410 +969,411 @@ export const RightPanel: React.FC<RightPanelProps> = ({
         )}
 
         {/* ======================================================== */}
-        {/* VIEW 2: RUN CALCULATION (MPI, OpenMP, Paths & Directory) */}
+        {/* VIEW 2: EFFICIENT RUN PANEL (REAL CLI + WINDOWS DESKTOP) */}
         {/* ======================================================== */}
         {activeView === 'run' && (
-          <div className="flex-1 flex flex-col p-3.5 space-y-3.5 bg-slate-50/60">
-            {/* Parallelism Configuration Card (MPI + OpenMP) */}
-            <div className="bg-white rounded-xl p-3 border border-slate-200 shadow-xs space-y-3">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <div className="w-7 h-7 rounded-lg bg-teal-50 text-teal-600 flex items-center justify-center font-bold">
-                    <Cpu size={15} />
-                  </div>
-                  <div>
-                    <h3 className="text-xs font-bold text-slate-900">MPI & OpenMP Threads</h3>
-                    <p className="text-[10px] text-slate-500">Hybrid parallel execution settings</p>
+          <div className="flex-1 flex flex-col p-3 space-y-3 bg-slate-50/70">
+            {/* Execution Mode Banner (Desktop Native CLI vs Web Browser) */}
+            {isDesktop ? (
+              <div className="bg-emerald-50 border border-emerald-200 rounded-xl px-3 py-2 flex items-center justify-between gap-2 text-[11px]">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
+                  <div className="min-w-0">
+                    <div className="font-bold text-emerald-900">Desktop CLI Execution Ready</div>
+                    <div className="text-[10px] text-emerald-700 truncate font-mono">
+                      {envInfo
+                        ? envInfo.hasWslPw
+                          ? `WSL pw.x detected (${envInfo.wslPwPath})`
+                          : envInfo.hasWindowsPw
+                          ? `Windows pw.x detected (${envInfo.windowsPwPath})`
+                          : 'Set pw.x path or run via WSL/PowerShell'
+                        : 'Checking installed QE environment...'}
+                    </div>
                   </div>
                 </div>
+                <button
+                  onClick={handleOpenExternalTerminal}
+                  className="px-2 py-1 rounded-lg bg-white hover:bg-emerald-100 text-emerald-800 border border-emerald-300 font-bold text-[10px] flex items-center gap-1 shrink-0 cursor-pointer"
+                  title="Open system terminal inside the active project folder"
+                >
+                  <Terminal size={11} />
+                  <span>Terminal</span>
+                </button>
+              </div>
+            ) : (
+              <div className="bg-slate-900 text-white rounded-xl p-3 flex items-center justify-between gap-2.5 shadow-sm">
+                <div className="min-w-0">
+                  <div className="text-[11px] font-bold flex items-center gap-1.5">
+                    <MonitorDown size={14} className="text-teal-400 shrink-0" />
+                    <span>Run QE Directly on Windows</span>
+                  </div>
+                  <p className="text-[10px] text-slate-300 mt-0.5 leading-snug">
+                    Browsers block direct CLI execution. Install the Windows Desktop App to run <code className="font-mono text-teal-300">pw.x</code> directly with live output streaming.
+                  </p>
+                </div>
+                <a
+                  href={WINDOWS_INSTALLER_RELEASE_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-2.5 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-500 text-white text-[10px] font-bold shrink-0 flex items-center gap-1 transition-colors"
+                >
+                  <Download size={12} />
+                  <span>.EXE</span>
+                </a>
+              </div>
+            )}
 
-                <div className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-teal-50 text-teal-700 border border-teal-200/60 font-mono">
-                  {mpiCores * ompThreads} Total Threads
+            {/* Compact Execution Settings Card */}
+            <div className="bg-white rounded-xl p-3 border border-slate-200 shadow-xs space-y-2.5">
+              {/* Shell Selector */}
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-slate-900">
+                  <Cpu size={14} className="text-teal-600" />
+                  <span>Execution Setup</span>
+                </div>
+                <div className="flex items-center p-0.5 bg-slate-100 rounded-lg border border-slate-200 text-[10px] font-bold">
+                  {(
+                    [
+                      { id: 'wsl', label: 'WSL / Linux' },
+                      { id: 'powershell', label: 'PowerShell' },
+                      { id: 'cmd', label: 'CMD' },
+                    ] as const
+                  ).map((sh) => (
+                    <button
+                      key={sh.id}
+                      onClick={() => handleShellChange(sh.id)}
+                      className={`px-2 py-0.5 rounded-md transition-all cursor-pointer ${
+                        execShell === sh.id ? 'bg-teal-600 text-white shadow-2xs' : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {sh.label}
+                    </button>
+                  ))}
                 </div>
               </div>
 
-              {/* MPI Processes & OpenMP Threads Selectors */}
+              {/* 2x2 Compact Parallelism & Mode Grid */}
               <div className="grid grid-cols-2 gap-2 text-xs">
                 <div>
-                  <label className="block text-[10px] font-bold text-slate-600 uppercase tracking-wider mb-1">
-                    MPI Processes (-np)
-                  </label>
-                  <select
-                    value={mpiCores}
-                    onChange={(e) => setMpiCores(Number(e.target.value))}
-                    className="w-full bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs text-slate-800 font-semibold focus:ring-1 focus:ring-teal-500 focus:outline-none cursor-pointer"
-                  >
-                    <option value="1">1 MPI Process (Serial)</option>
-                    <option value="2">2 MPI Processes</option>
-                    <option value="4">4 MPI Processes</option>
-                    <option value="8">8 MPI Processes</option>
-                    <option value="16">16 MPI Processes</option>
-                    <option value="32">32 MPI Processes</option>
-                    <option value="64">64 MPI Processes</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-[10px] font-bold text-slate-600 uppercase tracking-wider mb-1">
-                    OpenMP Threads (OMP)
-                  </label>
-                  <select
-                    value={ompThreads}
-                    onChange={(e) => setOmpThreads(Number(e.target.value))}
-                    className="w-full bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs text-slate-800 font-semibold focus:ring-1 focus:ring-teal-500 focus:outline-none cursor-pointer"
-                  >
-                    <option value="1">1 Thread (OMP=1)</option>
-                    <option value="2">2 Threads (OMP=2)</option>
-                    <option value="4">4 Threads (OMP=4)</option>
-                    <option value="8">8 Threads (OMP=8)</option>
-                    <option value="16">16 Threads (OMP=16)</option>
-                  </select>
-                </div>
-              </div>
-
-              {/* Calc Mode and MPI Runner */}
-              <div className="grid grid-cols-2 gap-2 text-xs pt-0.5">
-                <div>
-                  <label className="block text-[10px] font-bold text-slate-600 uppercase tracking-wider mb-1">
-                    Calculation Type
+                  <label className="block text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1">
+                    Calculation
                   </label>
                   <select
                     value={calcMode}
                     onChange={(e) => {
                       const newMode = e.target.value as any;
                       setCalcMode(newMode);
-                      onParamsChange(prev => ({
+                      setCustomCommandOverride(null);
+                      onParamsChange((prev) => ({
                         ...prev,
-                        control: {
-                          ...prev.control,
-                          calculation: newMode,
-                        }
+                        control: { ...prev.control, calculation: newMode },
                       }));
                     }}
-                    className="w-full bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs text-slate-800 font-medium focus:ring-1 focus:ring-teal-500 focus:outline-none cursor-pointer"
+                    className="w-full h-8 bg-slate-50 border border-slate-200 rounded-lg px-2 text-xs text-slate-800 font-semibold focus:ring-1 focus:ring-teal-500 focus:outline-none cursor-pointer"
                   >
-                    <option value="scf">SCF (Self-Consistent)</option>
-                    <option value="relax">Relax (Ionic Opt.)</option>
-                    <option value="vc-relax">VC-Relax (Cell Opt.)</option>
-                    <option value="bands">Bands (Band Struct.)</option>
+                    <option value="scf">SCF</option>
+                    <option value="relax">Relax (Ionic)</option>
+                    <option value="vc-relax">VC-Relax (Cell)</option>
+                    <option value="bands">Bands</option>
+                    <option value="nscf">NSCF / DOS</option>
                   </select>
                 </div>
 
                 <div>
-                  <label className="block text-[10px] font-bold text-slate-600 uppercase tracking-wider mb-1">
+                  <label className="block text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1">
                     MPI Launcher
                   </label>
                   <select
                     value={mpiExecutable}
-                    onChange={(e) => setMpiExecutable(e.target.value as any)}
-                    className="w-full bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs text-slate-800 font-medium focus:ring-1 focus:ring-teal-500 focus:outline-none cursor-pointer"
+                    onChange={(e) => {
+                      setMpiExecutable(e.target.value as any);
+                      setCustomCommandOverride(null);
+                    }}
+                    className="w-full h-8 bg-slate-50 border border-slate-200 rounded-lg px-2 text-xs text-slate-800 font-semibold focus:ring-1 focus:ring-teal-500 focus:outline-none cursor-pointer"
                   >
-                    <option value="mpirun">mpirun</option>
-                    <option value="mpiexec">mpiexec</option>
+                    <option value="mpirun">mpirun (OpenMPI)</option>
+                    <option value="mpiexec">mpiexec (MS-MPI)</option>
                     <option value="srun">srun (Slurm)</option>
+                    <option value="serial">Serial (No MPI)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1">
+                    MPI Cores (-np)
+                  </label>
+                  <select
+                    value={mpiCores}
+                    disabled={mpiExecutable === 'serial'}
+                    onChange={(e) => {
+                      setMpiCores(Number(e.target.value));
+                      setCustomCommandOverride(null);
+                    }}
+                    className="w-full h-8 bg-slate-50 border border-slate-200 rounded-lg px-2 text-xs text-slate-800 font-semibold disabled:opacity-50 focus:ring-1 focus:ring-teal-500 focus:outline-none cursor-pointer"
+                  >
+                    {[1, 2, 4, 8, 12, 16, 32, 64].map((n) => (
+                      <option key={n} value={n}>
+                        {n} {n === 1 ? 'Core' : 'Cores'}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1">
+                    OpenMP Threads
+                  </label>
+                  <select
+                    value={ompThreads}
+                    onChange={(e) => {
+                      setOmpThreads(Number(e.target.value));
+                      setCustomCommandOverride(null);
+                    }}
+                    className="w-full h-8 bg-slate-50 border border-slate-200 rounded-lg px-2 text-xs text-slate-800 font-semibold focus:ring-1 focus:ring-teal-500 focus:outline-none cursor-pointer"
+                  >
+                    {[1, 2, 4, 8, 16].map((n) => (
+                      <option key={n} value={n}>
+                        {n} {n === 1 ? 'Thread' : 'Threads'}
+                      </option>
+                    ))}
                   </select>
                 </div>
               </div>
-            </div>
 
-            {/* Executable Direction (pw.x) & Path to OpenMP Card */}
-            <div className="bg-white rounded-xl p-3 border border-slate-200 shadow-xs space-y-2.5">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-1.5 text-slate-900 font-bold text-xs">
-                  <Terminal size={14} className="text-teal-600" />
-                  <span>Direction of pw.x & Path to OpenMP</span>
-                </div>
+              {/* Collapsible Executable Paths */}
+              <div className="pt-1 border-t border-slate-100">
                 <button
-                  onClick={() => setShowScriptModal(true)}
-                  className="text-[10px] text-teal-700 hover:text-teal-800 font-semibold flex items-center gap-1 hover:underline"
+                  onClick={() => setShowAdvancedPaths((v) => !v)}
+                  className="w-full flex items-center justify-between text-[11px] font-semibold text-slate-500 hover:text-slate-800 py-0.5 cursor-pointer"
                 >
-                  <FileText size={12} />
-                  <span>View Script (run_mpi.sh)</span>
+                  <span className="flex items-center gap-1.5">
+                    <Terminal size={12} className="text-teal-600" />
+                    <span>Executable Path ({pwPath})</span>
+                  </span>
+                  {showAdvancedPaths ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
                 </button>
-              </div>
 
-              {/* pw.x direction / executable path input */}
-              <div className="space-y-1">
-                <div className="flex items-center justify-between">
-                  <label className="text-[10px] font-bold text-slate-600 uppercase tracking-wider">
-                    Direction of pw.x (Executable Path)
-                  </label>
-                  <div className="flex items-center gap-1">
-                    <button
-                      onClick={() => setPwPath('/usr/local/bin/pw.x')}
-                      className="text-[9px] px-1.5 py-0.5 bg-slate-100 hover:bg-slate-200 rounded text-slate-600"
-                    >
-                      /usr/local
-                    </button>
-                    <button
-                      onClick={() => setPwPath('/opt/qe-7.2/bin/pw.x')}
-                      className="text-[9px] px-1.5 py-0.5 bg-slate-100 hover:bg-slate-200 rounded text-slate-600"
-                    >
-                      /opt/qe
-                    </button>
-                    <button
-                      onClick={() => setPwPath('pw.x')}
-                      className="text-[9px] px-1.5 py-0.5 bg-slate-100 hover:bg-slate-200 rounded text-slate-600"
-                    >
-                      $PATH
-                    </button>
+                {showAdvancedPaths && (
+                  <div className="mt-2 space-y-2">
+                    <div>
+                      <label className="text-[10px] font-bold text-slate-500 uppercase">pw.x Binary Path</label>
+                      <input
+                        type="text"
+                        value={pwPath}
+                        onChange={(e) => {
+                          setPwPath(e.target.value);
+                          setCustomCommandOverride(null);
+                        }}
+                        placeholder={execShell === 'wsl' ? 'pw.x or /usr/bin/pw.x' : 'pw.x.exe or C:\\qe\\bin\\pw.x.exe'}
+                        className="mt-0.5 w-full bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs text-slate-800 font-mono focus:ring-1 focus:ring-teal-500 focus:outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[10px] font-bold text-slate-500 uppercase">OpenMP / Library Path (optional)</label>
+                      <input
+                        type="text"
+                        value={openmpPath}
+                        onChange={(e) => {
+                          setOpenmpPath(e.target.value);
+                          setCustomCommandOverride(null);
+                        }}
+                        placeholder="Optional LD_LIBRARY_PATH"
+                        className="mt-0.5 w-full bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs text-slate-800 font-mono focus:ring-1 focus:ring-teal-500 focus:outline-none"
+                      />
+                    </div>
                   </div>
-                </div>
-                <input
-                  type="text"
-                  value={pwPath}
-                  onChange={(e) => setPwPath(e.target.value)}
-                  placeholder="/usr/local/bin/pw.x or pw.x"
-                  className="w-full bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs text-slate-800 font-mono focus:ring-1 focus:ring-teal-500 focus:outline-none"
-                />
-              </div>
-
-              {/* Path to OpenMP input */}
-              <div className="space-y-1">
-                <div className="flex items-center justify-between">
-                  <label className="text-[10px] font-bold text-slate-600 uppercase tracking-wider">
-                    Path to OpenMP (LD_LIBRARY_PATH)
-                  </label>
-                  <div className="flex items-center gap-1">
-                    <button
-                      onClick={() => setOpenmpPath('/usr/lib/x86_64-linux-gnu')}
-                      className="text-[9px] px-1.5 py-0.5 bg-slate-100 hover:bg-slate-200 rounded text-slate-600"
-                    >
-                      Linux default
-                    </button>
-                    <button
-                      onClick={() => setOpenmpPath('/opt/intel/oneapi/compiler/latest/lib')}
-                      className="text-[9px] px-1.5 py-0.5 bg-slate-100 hover:bg-slate-200 rounded text-slate-600"
-                    >
-                      Intel oneAPI
-                    </button>
-                    <button
-                      onClick={() => setOpenmpPath('')}
-                      className="text-[9px] px-1.5 py-0.5 bg-slate-100 hover:bg-slate-200 rounded text-slate-600"
-                    >
-                      Clear
-                    </button>
-                  </div>
-                </div>
-                <input
-                  type="text"
-                  value={openmpPath}
-                  onChange={(e) => setOpenmpPath(e.target.value)}
-                  placeholder="/usr/lib/x86_64-linux-gnu or /opt/intel/oneapi/compiler/latest/lib"
-                  className="w-full bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs text-slate-800 font-mono focus:ring-1 focus:ring-teal-500 focus:outline-none"
-                />
+                )}
               </div>
             </div>
 
-            {/* Local Working Directory & Saved Files Card */}
-            <div className="bg-white rounded-xl p-3 border border-slate-200 shadow-xs space-y-2.5">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-1.5 text-slate-900 font-bold text-xs">
-                  <HardDrive size={14} className="text-teal-600" />
-                  <span>Local Directory (All Files Saved Here)</span>
+            {/* Project Working Folder Bar */}
+            <div className="bg-white rounded-xl p-2.5 border border-slate-200 shadow-xs space-y-2">
+              <div className="flex items-center justify-between gap-1.5">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800 min-w-0">
+                  <HardDrive size={13} className="text-teal-600 shrink-0" />
+                  <span className="truncate">{activeFolderLabel ? 'Project Folder' : 'Working Directory'}</span>
                 </div>
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    onClick={onOpenProjectFolder}
+                    className="text-[10px] px-2 py-0.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded border border-slate-200 flex items-center gap-1 cursor-pointer"
+                    title="Open an existing local project folder"
+                  >
+                    <FolderOpen size={11} className="text-teal-600" />
+                    <span>Open</span>
+                  </button>
                   {onSaveAs && (
                     <button
                       onClick={onSaveAs}
-                      className="text-[10px] px-2 py-0.5 bg-teal-50 hover:bg-teal-100 text-teal-700 font-semibold rounded border border-teal-200 flex items-center gap-1 transition-colors"
-                      title="Choose a location on your PC to save the project"
+                      className="text-[10px] px-2 py-0.5 bg-teal-50 hover:bg-teal-100 text-teal-700 font-semibold rounded border border-teal-200 flex items-center gap-1 cursor-pointer"
+                      title="Create new project folder and write inputs"
                     >
                       <FolderDown size={11} />
-                      <span>Save As...</span>
+                      <span>New</span>
                     </button>
                   )}
-                  {onSave && (
+                  {onSave && activeFolderLabel && (
                     <button
                       onClick={onSave}
-                      className="text-[10px] px-2 py-0.5 bg-blue-50 hover:bg-blue-100 text-blue-700 font-semibold rounded border border-blue-200 flex items-center gap-1 transition-colors"
-                      title="Save current project and input file"
+                      className="text-[10px] px-2 py-0.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 font-semibold rounded border border-emerald-200 flex items-center gap-1 cursor-pointer"
+                      title="Sync input files to folder"
                     >
                       <FolderCheck size={11} />
-                      <span>Save</span>
+                      <span>Sync</span>
+                    </button>
+                  )}
+                  {desktopAPI && activeFolderLabel && (
+                    <button
+                      onClick={() => desktopAPI.openFolderInExplorer(activeFolderLabel)}
+                      className="text-[10px] px-1.5 py-0.5 bg-white hover:bg-slate-100 text-slate-600 rounded border border-slate-200 cursor-pointer"
+                      title="Open in Windows Explorer"
+                    >
+                      <ExternalLink size={11} />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <input
+                type="text"
+                value={workDir}
+                onChange={(e) => {
+                  setWorkDir(e.target.value);
+                  setWorkDirUserEdited(true);
+                }}
+                placeholder="C:\qe_projects\Si8_scf or ~/qe_runs/Si8"
+                className="w-full bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 text-[11px] text-slate-800 font-mono focus:ring-1 focus:ring-teal-500 focus:outline-none"
+              />
+
+              <div className="flex items-center gap-1.5">
+                <button
+                  onClick={handleDownloadRunDirectoryZip}
+                  disabled={isDownloadingZip}
+                  className="flex-1 py-1.5 px-2 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-lg text-[10px] font-semibold text-slate-700 flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  {isDownloadingZip ? <RotateCw size={11} className="animate-spin text-teal-600" /> : <FileArchive size={11} className="text-teal-600" />}
+                  <span>Download Folder (.zip)</span>
+                </button>
+                <button
+                  onClick={() => setShowScriptModal(true)}
+                  className="py-1.5 px-2.5 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-lg text-[10px] font-semibold text-slate-700 flex items-center gap-1 transition-colors cursor-pointer"
+                >
+                  <FileText size={11} className="text-teal-600" />
+                  <span>Script</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Editable Command-Line Preview Card */}
+            <div className="bg-slate-900 rounded-xl p-3 text-slate-200 space-y-2 border border-slate-800 shadow-inner">
+              <div className="flex items-center justify-between text-[11px]">
+                <div className="flex items-center gap-1.5 font-bold font-mono text-teal-400">
+                  <Terminal size={12} />
+                  <span>Command Line</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  {customCommandOverride !== null && (
+                    <button
+                      onClick={() => setCustomCommandOverride(null)}
+                      className="text-[10px] text-amber-300 hover:text-amber-200 flex items-center gap-0.5 cursor-pointer"
+                      title="Reset to auto-generated command"
+                    >
+                      <RefreshCw size={10} />
+                      <span>Reset</span>
                     </button>
                   )}
                   <button
-                    onClick={() => {
-                      setWorkDir(`~/qe_runs/${prefix}`);
-                      setWorkDirUserEdited(false);
-                    }}
-                    className="text-[9px] text-slate-500 hover:text-slate-800 flex items-center gap-0.5 ml-1"
-                    title="Reset to default structure directory"
+                    onClick={() => handleCopyCommand()}
+                    className="flex items-center gap-1 text-[10px] text-slate-300 hover:text-white px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 transition-colors cursor-pointer"
                   >
-                    <RefreshCw size={10} />
-                    <span>Reset</span>
+                    {copiedCommand ? <Check size={11} className="text-teal-400" /> : <Copy size={11} />}
+                    <span>{copiedCommand ? 'Copied' : 'Copy'}</span>
                   </button>
                 </div>
               </div>
 
-              {savedDirectoryName && (
-                <div className="flex items-center justify-between px-2.5 py-1.5 bg-emerald-50 border border-emerald-200 rounded-lg text-[10px] text-emerald-800">
-                  <div className="flex items-center gap-1.5 truncate">
-                    <FolderCheck size={13} className="text-emerald-600 shrink-0" />
-                    <span className="font-semibold">Linked PC Folder:</span>
-                    <span className="font-mono font-bold truncate">{savedDirectoryName}</span>
-                  </div>
-                  <span className="shrink-0 text-[9px] font-mono bg-emerald-100 text-emerald-900 px-1.5 py-0.5 rounded font-bold border border-emerald-300">
-                    outdir = './'
+              <textarea
+                rows={2}
+                value={activeCommand}
+                onChange={(e) => setCustomCommandOverride(e.target.value)}
+                spellCheck={false}
+                className="w-full p-2 bg-slate-950 rounded-lg font-mono text-[10px] text-teal-300 leading-relaxed border border-slate-800 focus:outline-none focus:border-teal-500 resize-none"
+              />
+            </div>
+
+            {/* Primary Execute / Stop Action Button */}
+            <div className="flex items-center gap-2">
+              {isExecuting ? (
+                <button
+                  onClick={handleStopCalculation}
+                  className="w-full py-2.5 px-4 rounded-xl font-bold text-xs flex items-center justify-center gap-2 bg-rose-600 hover:bg-rose-700 text-white shadow-md transition-all cursor-pointer"
+                >
+                  <Square size={14} fill="currentColor" />
+                  <span>Stop QE Process</span>
+                </button>
+              ) : (
+                <button
+                  onClick={handleOpenExecutePrompt}
+                  disabled={!structure || structure.atoms.length === 0}
+                  className="w-full py-2.5 px-4 rounded-xl font-bold text-xs flex items-center justify-center gap-2 bg-teal-600 hover:bg-teal-700 disabled:opacity-50 text-white shadow-md shadow-teal-600/20 active:scale-[0.99] transition-all cursor-pointer"
+                >
+                  <Play size={14} />
+                  <span>
+                    {isDesktop
+                      ? `Execute QE Calculation (${execShell.toUpperCase()})`
+                      : 'Execute / Prompt QE Command'}
                   </span>
-                </div>
-              )}
-
-              {/* Working directory input */}
-              <div className="space-y-1">
-                <input
-                  type="text"
-                  value={workDir}
-                  onChange={(e) => {
-                    setWorkDir(e.target.value);
-                    setWorkDirUserEdited(true);
-                  }}
-                  placeholder="e.g. ~/qe_runs/si8 or ./calculations/si8"
-                  className="w-full bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs text-slate-800 font-mono font-medium focus:ring-1 focus:ring-teal-500 focus:outline-none"
-                />
-              </div>
-
-              {/* List of files stored in this local directory */}
-              <div className="bg-slate-50/80 rounded-lg p-2 border border-slate-200 space-y-1.5">
-                <div className="text-[10px] font-bold text-slate-600 flex items-center justify-between">
-                  <span>Directory Artifacts ({workDir})</span>
-                  <span className="text-[9px] text-teal-700 font-normal">All saved to directory</span>
-                </div>
-
-                <div className="grid grid-cols-2 gap-1.5 text-[10px] font-mono">
-                  <div className="flex items-center gap-1 text-slate-700 bg-white px-2 py-1 rounded border border-slate-200">
-                    <FileCode size={11} className="text-teal-600 shrink-0" />
-                    <span className="truncate">{calcMode}.{prefix}.in</span>
-                    <span className="ml-auto text-[8px] bg-teal-50 text-teal-700 px-1 rounded">Input</span>
-                  </div>
-
-                  <div className="flex items-center gap-1 text-slate-700 bg-white px-2 py-1 rounded border border-slate-200">
-                    <Terminal size={11} className="text-amber-600 shrink-0" />
-                    <span className="truncate">run_mpi.sh</span>
-                    <span className="ml-auto text-[8px] bg-amber-50 text-amber-700 px-1 rounded">Script</span>
-                  </div>
-
-                  <div className="flex items-center gap-1 text-slate-700 bg-white px-2 py-1 rounded border border-slate-200">
-                    <FileText size={11} className="text-blue-600 shrink-0" />
-                    <span className="truncate">{calcMode}.{prefix}.out</span>
-                    <span className="ml-auto text-[8px] bg-blue-50 text-blue-700 px-1 rounded">Output</span>
-                  </div>
-
-                  <div className="flex items-center gap-1 text-slate-700 bg-white px-2 py-1 rounded border border-slate-200">
-                    <Folder size={11} className="text-indigo-600 shrink-0" />
-                    <span className="truncate">{prefix}.save/</span>
-                    <span className="ml-auto text-[8px] bg-indigo-50 text-indigo-700 px-1 rounded">Density</span>
-                  </div>
-                </div>
-
-                {/* Download Zip of Entire Directory */}
-                <button
-                  onClick={handleDownloadRunDirectoryZip}
-                  disabled={isDownloadingZip}
-                  className="w-full mt-1 py-1.5 px-2 bg-white hover:bg-slate-100 border border-slate-300 rounded-md text-[11px] font-semibold text-slate-700 flex items-center justify-center gap-1.5 transition-colors shadow-2xs"
-                >
-                  {isDownloadingZip ? (
-                    <RotateCw size={12} className="animate-spin text-teal-600" />
-                  ) : (
-                    <FileArchive size={12} className="text-teal-600" />
-                  )}
-                  <span>Download Run Directory Package (.zip)</span>
                 </button>
-              </div>
-            </div>
-
-            {/* MPI Run Command Preview Card */}
-            <div className="bg-slate-900 rounded-xl p-3 text-slate-200 space-y-2 border border-slate-800 shadow-inner">
-              <div className="flex items-center justify-between text-[11px]">
-                <div className="flex items-center gap-1.5 font-bold font-mono text-teal-400">
-                  <Play size={12} />
-                  <span>MPI Run Command</span>
-                </div>
-                <button
-                  onClick={handleCopyCommand}
-                  className="flex items-center gap-1 text-[10px] text-slate-400 hover:text-slate-200 px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 transition-colors"
-                  title="Copy command"
-                >
-                  {copiedCommand ? <Check size={11} className="text-teal-400" /> : <Copy size={11} />}
-                  <span>{copiedCommand ? 'Copied!' : 'Copy Command'}</span>
-                </button>
-              </div>
-
-              <div className="p-2 bg-slate-950 rounded-lg font-mono text-[10px] text-teal-300 leading-relaxed overflow-x-auto select-all border border-slate-800">
-                <code>{currentMPICommand}</code>
-              </div>
-            </div>
-
-            {/* Run Button Action */}
-            <div className="space-y-2">
-              <button
-                onClick={handleRunCalculation}
-                disabled={isExecuting || !structure || structure.atoms.length === 0}
-                className={`w-full py-2.5 px-4 rounded-xl font-bold text-xs flex items-center justify-center gap-2 shadow-md transition-all ${
-                  isExecuting
-                    ? 'bg-amber-600 text-white cursor-wait animate-pulse'
-                    : 'bg-teal-600 hover:bg-teal-700 text-white shadow-teal-600/20 active:scale-[0.99]'
-                }`}
-              >
-                {isExecuting ? (
-                  <>
-                    <RotateCw size={15} className="animate-spin" />
-                    <span>Running MPI Calculation ({execProgress}%)...</span>
-                  </>
-                ) : (
-                  <>
-                    <Play size={15} />
-                    <span>Execute MPI Run ({mpiCores} MPI x {ompThreads} OMP)</span>
-                  </>
-                )}
-              </button>
-
-              {/* Progress bar */}
-              {isExecuting && (
-                <div className="space-y-1">
-                  <div className="w-full bg-slate-200 rounded-full h-1.5 overflow-hidden">
-                    <div
-                      className="bg-teal-600 h-1.5 rounded-full transition-all duration-300"
-                      style={{ width: `${execProgress}%` }}
-                    />
-                  </div>
-                  <p className="text-[10px] text-slate-500 font-mono text-center">
-                    {execStatusMessage}
-                  </p>
-                </div>
               )}
             </div>
 
-            {/* Live Terminal / Console Output */}
-            <div className="flex-1 flex flex-col min-h-[220px] bg-slate-900 rounded-xl border border-slate-800 overflow-hidden shadow-inner">
-              <div className="flex items-center justify-between px-3 py-2 bg-slate-950 border-b border-slate-800 text-[11px] text-slate-400">
+            {/* Live Command Output Console */}
+            <div className="flex-1 flex flex-col min-h-[190px] bg-slate-900 rounded-xl border border-slate-800 overflow-hidden shadow-inner">
+              <div className="flex items-center justify-between px-3 py-1.5 bg-slate-950 border-b border-slate-800 text-[11px] text-slate-400">
                 <div className="flex items-center gap-1.5 font-mono">
-                  <Terminal size={13} className="text-teal-400" />
-                  <span>Execution Output (Local Run)</span>
+                  <Terminal size={12} className="text-teal-400" />
+                  <span>Console Output</span>
                 </div>
                 <div className="flex items-center gap-2">
                   {isExecuting && (
-                    <span className="flex items-center gap-1 text-[10px] text-amber-400 font-medium">
+                    <span className="flex items-center gap-1 text-[10px] text-amber-400 font-bold">
                       <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-ping" />
-                      Live
+                      Running
                     </span>
                   )}
-                  {execSteps.length > 0 && (
-                    <span className="text-[10px] text-slate-500 font-mono">
-                      Step {execSteps.length}
+                  {!isExecuting && lastExitCode !== null && (
+                    <span
+                      className={`text-[10px] font-mono font-bold px-1.5 py-0.2 rounded ${
+                        lastExitCode === 0 ? 'bg-emerald-500/20 text-emerald-300' : 'bg-rose-500/20 text-rose-300'
+                      }`}
+                    >
+                      exit {lastExitCode}
                     </span>
+                  )}
+                  {execLogs.length > 0 && !isExecuting && (
+                    <button
+                      onClick={() => {
+                        setExecLogs([]);
+                        setLastExitCode(null);
+                      }}
+                      className="text-slate-500 hover:text-slate-200 cursor-pointer"
+                      title="Clear console"
+                    >
+                      <Trash2 size={11} />
+                    </button>
                   )}
                 </div>
               </div>
 
-              <div className="flex-1 p-3 font-mono text-[10px] text-teal-300 space-y-1 overflow-y-auto custom-scrollbar select-text">
+              <div className="flex-1 p-2.5 font-mono text-[10px] space-y-0.5 overflow-y-auto custom-scrollbar select-text">
                 {execLogs.length === 0 ? (
                   <div className="h-full flex flex-col items-center justify-center text-slate-500 text-center p-4">
-                    <Play size={24} className="mb-1.5 opacity-40 text-teal-400" />
-                    <p className="font-sans text-xs text-slate-400">Ready to execute MPI run</p>
-                    <p className="font-sans text-[11px] text-slate-500 mt-0.5">
-                      All files will be saved into <span className="font-mono text-teal-400">{workDir}</span>
+                    <Terminal size={22} className="mb-1.5 opacity-40 text-teal-400" />
+                    <p className="font-sans text-xs text-slate-400">
+                      {isDesktop ? 'Ready to run Quantum ESPRESSO locally' : 'Ready to generate CLI execution command'}
+                    </p>
+                    <p className="font-sans text-[10px] text-slate-500 mt-0.5">
+                      Output written to <span className="font-mono text-teal-400">{outputFileName}</span> automatically updates the Results tab.
                     </p>
                   </div>
                 ) : (
@@ -1322,18 +1381,16 @@ export const RightPanel: React.FC<RightPanelProps> = ({
                     <div
                       key={index}
                       className={
-                        log.startsWith('[SUCCESS]')
-                          ? 'text-emerald-400 font-bold'
-                          : log.startsWith('[RESULT]')
-                          ? 'text-amber-300 font-bold'
-                          : log.startsWith('[WORKDIR]') || log.startsWith('[STORAGE]')
+                        log.stream === 'stderr'
+                          ? 'text-rose-400'
+                          : log.stream === 'system'
                           ? 'text-sky-300 font-semibold'
-                          : log.startsWith('[ENV]') || log.startsWith('[MPI-RUN]')
-                          ? 'text-purple-300'
+                          : log.text.includes('!    total energy') || log.text.includes('JOB DONE')
+                          ? 'text-emerald-400 font-bold'
                           : 'text-slate-300'
                       }
                     >
-                      {log}
+                      {log.text}
                     </div>
                   ))
                 )}
@@ -1341,18 +1398,17 @@ export const RightPanel: React.FC<RightPanelProps> = ({
               </div>
             </div>
 
-            {/* Quick Link to Results if Completed */}
             {calculationResult && !isExecuting && (
               <button
                 onClick={() => onViewChange('results')}
-                className="w-full py-2 px-3 bg-teal-50 hover:bg-teal-100 text-teal-800 border border-teal-200 rounded-xl text-xs font-bold flex items-center justify-between transition-colors shadow-xs"
+                className="w-full py-2 px-3 bg-teal-50 hover:bg-teal-100 text-teal-800 border border-teal-200 rounded-xl text-xs font-bold flex items-center justify-between transition-colors shadow-xs cursor-pointer"
               >
-                <div className="flex items-center gap-2">
-                  <CheckCircle2 size={16} className="text-teal-600" />
-                  <span>Calculation Finished: {calculationResult.totalEnergyRy.toFixed(6)} Ry</span>
+                <div className="flex items-center gap-2 min-w-0">
+                  <CheckCircle2 size={15} className="text-teal-600 shrink-0" />
+                  <span className="truncate">Latest Energy: {calculationResult.totalEnergyRy.toFixed(6)} Ry</span>
                 </div>
-                <div className="flex items-center gap-1 text-teal-700">
-                  <span>View Results</span>
+                <div className="flex items-center gap-1 text-teal-700 shrink-0">
+                  <span>Results</span>
                   <ChevronRight size={14} />
                 </div>
               </button>
@@ -1396,56 +1452,214 @@ export const RightPanel: React.FC<RightPanelProps> = ({
         )}
       </div>
 
-      {/* Local Executable MPI Bash Script Modal */}
-      {showScriptModal && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-xs z-50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-lg w-full shadow-2xl border border-slate-200 overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+      {/* ======================================================== */}
+      {/* RUN COMMAND PROMPT MODAL                                 */}
+      {/* ======================================================== */}
+      {showRunPromptModal && (
+        <div
+          className="fixed inset-0 bg-black/60 backdrop-blur-xs z-50 flex items-center justify-center p-4"
+          onClick={() => setShowRunPromptModal(false)}
+        >
+          <div
+            className="bg-white rounded-2xl max-w-lg w-full shadow-2xl border border-slate-200 overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200 bg-slate-50">
               <div className="flex items-center gap-2">
                 <Terminal size={18} className="text-teal-600" />
-                <h3 className="font-bold text-slate-900 text-sm">Executable MPI Script (run_mpi.sh)</h3>
+                <div>
+                  <h3 className="font-bold text-slate-900 text-sm">
+                    {isDesktop ? 'Execute Quantum ESPRESSO Command' : 'Run Quantum ESPRESSO from Command Line'}
+                  </h3>
+                  <p className="text-[10px] text-slate-500">
+                    {isDesktop
+                      ? `Will sync ${inputFileName} & execute directly via ${execShell.toUpperCase()}`
+                      : 'Copy & run in your terminal, or install the Windows Desktop App for 1-click CLI execution'}
+                  </p>
+                </div>
               </div>
               <button
-                onClick={() => setShowScriptModal(false)}
-                className="p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200 transition-colors"
+                onClick={() => setShowRunPromptModal(false)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200"
               >
                 <X size={16} />
               </button>
             </div>
 
             <div className="p-4 space-y-3">
-              <p className="text-xs text-slate-600 leading-relaxed">
-                This executable shell script saves and runs the calculation inside <code className="bg-slate-100 px-1 py-0.5 rounded text-teal-700 font-mono font-bold">{workDir}</code> with your configured MPI cores and OpenMP threads.
-              </p>
+              {/* Target Folder Info */}
+              <div className="flex items-center justify-between gap-2 px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs">
+                <div className="min-w-0">
+                  <span className="text-[10px] font-bold uppercase text-slate-400 block">Project Folder</span>
+                  <span className="font-mono font-bold text-slate-800 truncate block">
+                    {activeFolderLabel || workDir || '(Will prompt to choose folder)'}
+                  </span>
+                </div>
+                <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-teal-50 text-teal-700 border border-teal-200 shrink-0">
+                  {execShell.toUpperCase()}
+                </span>
+              </div>
 
-              <div className="relative">
+              {/* Editable Command Prompt Input */}
+              <div className="space-y-1">
+                <div className="flex items-center justify-between">
+                  <label className="text-[10px] font-extrabold uppercase tracking-wider text-slate-500">
+                    Command to Execute
+                  </label>
+                  <button
+                    onClick={() => handleCopyCommand(isDesktop ? promptCommand : copyableTerminalCommand)}
+                    className="text-[10px] font-bold text-teal-700 hover:text-teal-800 flex items-center gap-1 cursor-pointer"
+                  >
+                    {copiedCommand ? <Check size={12} /> : <Copy size={12} />}
+                    <span>{copiedCommand ? 'Copied!' : 'Copy Command'}</span>
+                  </button>
+                </div>
                 <textarea
-                  className="w-full h-64 bg-slate-900 text-teal-300 font-mono text-[11px] p-3 rounded-xl resize-none focus:outline-none leading-relaxed selection:bg-teal-700 selection:text-white"
-                  value={currentBashScript}
-                  readOnly
+                  rows={3}
+                  value={isDesktop ? promptCommand : copyableTerminalCommand}
+                  onChange={(e) => {
+                    setPromptCommand(e.target.value);
+                    setCustomCommandOverride(e.target.value);
+                  }}
                   spellCheck={false}
+                  className="w-full bg-slate-900 text-teal-300 font-mono text-xs p-3 rounded-xl border border-slate-700 focus:outline-none focus:ring-2 focus:ring-teal-500 resize-none"
                 />
               </div>
 
-              <div className="flex items-center justify-between pt-1">
-                <div className="text-[10px] text-slate-500 font-mono">
-                  chmod +x run_mpi.sh && ./run_mpi.sh
-                </div>
-                <div className="flex items-center gap-2">
+              {isDesktop ? (
+                <div className="flex items-center justify-between gap-2 pt-1">
                   <button
-                    onClick={() => setShowScriptModal(false)}
-                    className="px-3 py-1.5 text-xs text-slate-600 hover:bg-slate-100 rounded-lg transition-colors font-medium"
+                    onClick={handleOpenExternalTerminal}
+                    className="px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer"
                   >
-                    Close
+                    <Terminal size={13} />
+                    <span>Open Terminal</span>
                   </button>
-                  <button
-                    onClick={handleCopyScript}
-                    className="px-4 py-1.5 bg-teal-600 hover:bg-teal-700 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors shadow-sm"
-                  >
-                    {copiedScript ? <Check size={14} /> : <Copy size={14} />}
-                    <span>{copiedScript ? 'Copied to Clipboard!' : 'Copy Script'}</span>
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      onClick={() => setShowRunPromptModal(false)}
+                      className="px-3 py-2 text-xs text-slate-600 hover:bg-slate-100 rounded-xl font-semibold cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      onClick={handleConfirmDesktopExecute}
+                      className="px-4 py-2 bg-teal-600 hover:bg-teal-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-sm cursor-pointer"
+                    >
+                      <Play size={13} />
+                      <span>Run Now</span>
+                    </button>
+                  </div>
                 </div>
+              ) : (
+                <div className="space-y-2.5">
+                  <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 flex items-start gap-2 text-[11px] text-amber-900">
+                    <AlertTriangle size={15} className="text-amber-600 shrink-0 mt-0.5" />
+                    <div className="leading-snug">
+                      Web browsers cannot spawn local executables (<code className="font-mono">pw.x</code>). Paste the command above in your terminal, or install <strong>Seal Desktop for Windows</strong> to execute directly with live console &amp; Results tracking.
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      onClick={async () => {
+                        if (onSave) await onSave();
+                        handleCopyCommand(copyableTerminalCommand);
+                      }}
+                      className="py-2 px-3 bg-teal-600 hover:bg-teal-700 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Copy size={13} />
+                      <span>Save &amp; Copy Command</span>
+                    </button>
+                    <button
+                      onClick={handleDownloadRunnerScript}
+                      className="py-2 px-3 bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-200 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Download size={13} className="text-teal-600" />
+                      <span>
+                        Download {execShell === 'powershell' || execShell === 'cmd' ? 'run_qe.bat' : 'run_mpi.sh'}
+                      </span>
+                    </button>
+                  </div>
+
+                  <a
+                    href={WINDOWS_INSTALLER_RELEASE_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="w-full py-2.5 px-4 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-2 shadow-sm transition-colors"
+                  >
+                    <MonitorDown size={15} className="text-teal-400" />
+                    <span>Download Seal Desktop Installer for Windows (.exe)</span>
+                  </a>
+
+                  <div className="flex items-center justify-between pt-1 border-t border-slate-100">
+                    <button
+                      onClick={handleLoadSamplePreview}
+                      className="text-[11px] text-slate-500 hover:text-teal-700 font-semibold underline cursor-pointer"
+                    >
+                      Preview sample output in Results tab
+                    </button>
+                    <button
+                      onClick={() => setShowRunPromptModal(false)}
+                      className="px-3 py-1 text-xs text-slate-500 hover:text-slate-800 font-semibold cursor-pointer"
+                    >
+                      Close
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Runner Script Preview Modal */}
+      {showScriptModal && (
+        <div
+          className="fixed inset-0 bg-black/60 backdrop-blur-xs z-50 flex items-center justify-center p-4"
+          onClick={() => setShowScriptModal(false)}
+        >
+          <div
+            className="bg-white rounded-2xl max-w-lg w-full shadow-2xl border border-slate-200 overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200 bg-slate-50">
+              <div className="flex items-center gap-2">
+                <Terminal size={18} className="text-teal-600" />
+                <h3 className="font-bold text-slate-900 text-sm">
+                  Runner Script ({execShell === 'powershell' || execShell === 'cmd' ? 'run_qe.bat' : 'run_mpi.sh'})
+                </h3>
+              </div>
+              <button
+                onClick={() => setShowScriptModal(false)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="p-4 space-y-3">
+              <textarea
+                className="w-full h-60 bg-slate-900 text-teal-300 font-mono text-[11px] p-3 rounded-xl resize-none focus:outline-none leading-relaxed"
+                value={execShell === 'powershell' || execShell === 'cmd' ? currentWindowsBatScript : currentBashScript}
+                readOnly
+                spellCheck={false}
+              />
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  onClick={handleDownloadRunnerScript}
+                  className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Download size={13} />
+                  <span>Download</span>
+                </button>
+                <button
+                  onClick={handleCopyScript}
+                  className="px-4 py-1.5 bg-teal-600 hover:bg-teal-700 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                >
+                  {copiedScript ? <Check size={14} /> : <Copy size={14} />}
+                  <span>{copiedScript ? 'Copied!' : 'Copy Script'}</span>
+                </button>
               </div>
             </div>
           </div>

@@ -1,6 +1,15 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { CrystalStructure, QEParams } from '../types';
 import { parseQEOutputLog, ParsedQELogData } from '../utils/qeParser';
+import { tryLocalParse } from '../utils/localParsers';
+import {
+  generateQEInput,
+  generatePPInput,
+  generatePHInput,
+  generateConvergenceInputs,
+  generateConvergenceBatchScript,
+} from '../utils/qeGenerator';
+import { getDesktopAPI } from '../utils/desktopBridge';
 import {
   StoredProjectEntry,
   LocalOutFileEntry,
@@ -24,6 +33,9 @@ import {
 
 export type FolderPermissionState = 'none' | 'prompt' | 'granted' | 'readonly';
 
+const DESKTOP_RECENT_KEY = 'seal_desktop_recent_projects_v1';
+const DESKTOP_ACTIVE_KEY = 'seal_desktop_active_project_v1';
+
 interface CachedParseEntry {
   lastModified: number;
   size: number;
@@ -36,8 +48,29 @@ export interface ProjectWorkspaceOptions {
   onIframeBlocked?: () => void;
 }
 
+function loadDesktopProjectsFromStorage(): StoredProjectEntry[] {
+  try {
+    const raw = localStorage.getItem(DESKTOP_RECENT_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((p) => p && p.id && p.fullPath) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveDesktopProjectsToStorage(list: StoredProjectEntry[], activeId: string | null) {
+  try {
+    localStorage.setItem(DESKTOP_RECENT_KEY, JSON.stringify(list.slice(0, 12)));
+    if (activeId) localStorage.setItem(DESKTOP_ACTIVE_KEY, activeId);
+    else localStorage.removeItem(DESKTOP_ACTIVE_KEY);
+  } catch {}
+}
+
 export function useProjectWorkspace(options: ProjectWorkspaceOptions = {}) {
   const { onProjectLoaded, onNotify, onIframeBlocked } = options;
+  const desktopAPI = getDesktopAPI();
+  const isDesktop = !!desktopAPI;
 
   const [recentProjects, setRecentProjects] = useState<StoredProjectEntry[]>([]);
   const [activeProject, setActiveProject] = useState<StoredProjectEntry | null>(null);
@@ -60,8 +93,8 @@ export function useProjectWorkspace(options: ProjectWorkspaceOptions = {}) {
   const parseCacheRef = useRef<Map<string, CachedParseEntry>>(new Map());
   const scanInFlightRef = useRef<boolean>(false);
   const activeHandleRef = useRef<any>(null);
+  const activeDesktopPathRef = useRef<string | null>(null);
 
-  // Keep latest callbacks in refs so effects remain stable
   const onProjectLoadedRef = useRef(onProjectLoaded);
   const onNotifyRef = useRef(onNotify);
   const onIframeBlockedRef = useRef(onIframeBlocked);
@@ -70,8 +103,8 @@ export function useProjectWorkspace(options: ProjectWorkspaceOptions = {}) {
   onIframeBlockedRef.current = onIframeBlocked;
 
   activeHandleRef.current = activeProject?.dirHandle ?? null;
+  activeDesktopPathRef.current = isDesktop ? (activeProject?.fullPath ?? null) : null;
 
-  // Helper: incrementally parse only new/modified files
   const rebuildParsedMap = useCallback((files: LocalOutFileEntry[]) => {
     const nextParsed = new Map<string, ParsedQELogData>();
     const nextCache = new Map<string, CachedParseEntry>();
@@ -93,12 +126,82 @@ export function useProjectWorkspace(options: ProjectWorkspaceOptions = {}) {
     return nextParsed;
   }, []);
 
-  // Perform an incremental scan of the active local folder
+  // Incremental scan (works natively via Electron fs OR via Browser File System Access API)
   const scanActiveFolder = useCallback(
-    async (opts?: { forceFull?: boolean; silent?: boolean; handleOverride?: any }) => {
+    async (opts?: { forceFull?: boolean; silent?: boolean; handleOverride?: any; pathOverride?: string }) => {
+      if (scanInFlightRef.current) return false;
+
+      // Desktop native filesystem path
+      if (desktopAPI) {
+        const dirPath = opts?.pathOverride ?? activeDesktopPathRef.current;
+        if (!dirPath) return false;
+
+        scanInFlightRef.current = true;
+        if (!opts?.silent) setIsScanning(true);
+        try {
+          const prevMap = opts?.forceFull ? new Map<string, LocalOutFileEntry>() : filesByPathRef.current;
+          const knownMeta: Record<string, { lastModified: number; size: number }> = {};
+          prevMap.forEach((v, k) => {
+            knownMeta[k] = { lastModified: v.lastModified, size: v.size };
+          });
+
+          const scan = await desktopAPI.scanOutFiles(dirPath, knownMeta);
+          if (!scan.ok) return false;
+
+          let hasChanges = scan.removedPaths.length > 0;
+          const merged: LocalOutFileEntry[] = [];
+          for (const item of scan.files) {
+            const lower = item.name.toLowerCase();
+            if (
+              !lower.endsWith('.out') &&
+              !lower.endsWith('.dos') &&
+              !lower.endsWith('.gnu') &&
+              !lower.endsWith('.bands')
+            ) {
+              continue;
+            }
+            if (item.unchanged && prevMap.has(item.path)) {
+              merged.push(prevMap.get(item.path)!);
+            } else {
+              hasChanges = true;
+              merged.push({
+                name: item.name,
+                path: item.path,
+                content: item.content ?? '',
+                lastModified: item.lastModified,
+                size: item.size,
+              });
+            }
+          }
+
+          const nextMap = new Map<string, LocalOutFileEntry>();
+          merged.forEach((f) => nextMap.set(f.path, f));
+          filesByPathRef.current = nextMap;
+          setLastSyncedAt(Date.now());
+
+          if (hasChanges || opts?.forceFull) {
+            setFolderFiles(merged);
+            rebuildParsedMap(merged);
+            if (hasChanges) setLiveUpdateCount((c) => c + 1);
+            setSelectedFilePath((prev) => {
+              if (prev && nextMap.has(prev)) return prev;
+              const preferredOut = merged.find((f) => f.name.toLowerCase().endsWith('.out'));
+              return preferredOut?.path || merged[0]?.path || '';
+            });
+          }
+          return hasChanges;
+        } catch (err) {
+          console.warn('Desktop folder scan error:', err);
+          return false;
+        } finally {
+          scanInFlightRef.current = false;
+          if (!opts?.silent) setIsScanning(false);
+        }
+      }
+
+      // Browser File System Access API path
       const handle = opts?.handleOverride ?? activeHandleRef.current;
       if (!handle) return false;
-      if (scanInFlightRef.current) return false;
 
       scanInFlightRef.current = true;
       if (!opts?.silent) setIsScanning(true);
@@ -113,7 +216,6 @@ export function useProjectWorkspace(options: ProjectWorkspaceOptions = {}) {
         const prevMap = opts?.forceFull ? new Map<string, LocalOutFileEntry>() : filesByPathRef.current;
         const scan = await scanOutFilesIncremental(handle, prevMap);
 
-        // Keep only .out / .log / .dos / .gnu / .bands / .dat (prioritize .out in UI dropdown)
         const outOnly = scan.files.filter((f) => {
           const lower = f.name.toLowerCase();
           return (
@@ -152,18 +254,32 @@ export function useProjectWorkspace(options: ProjectWorkspaceOptions = {}) {
         if (!opts?.silent) setIsScanning(false);
       }
     },
-    [rebuildParsedMap]
+    [desktopAPI, rebuildParsedMap]
   );
 
-  // Restore saved projects & active project handle from IndexedDB on startup
+  // Restore saved projects & active project on startup
   useEffect(() => {
     let cancelled = false;
     const init = async () => {
+      if (desktopAPI) {
+        const projects = loadDesktopProjectsFromStorage();
+        const activeId = localStorage.getItem(DESKTOP_ACTIVE_KEY);
+        if (cancelled) return;
+        setRecentProjects(projects);
+        const target = (activeId ? projects.find((p) => p.id === activeId) : null) || projects[0] || null;
+        if (target) {
+          setActiveProject(target);
+          activeDesktopPathRef.current = target.fullPath;
+          setPermissionState('granted');
+          await scanActiveFolder({ forceFull: true, pathOverride: target.fullPath });
+        }
+        return;
+      }
+
       try {
         let projects = await getRecentProjects();
         let activeId = await getActiveProjectId();
 
-        // Migrate legacy single-handle storage if recentProjects is empty
         if (projects.length === 0) {
           const legacyProj = await retrieveHandle('projectDirHandle');
           const legacyParentName = await retrieveHandle('parentDirName');
@@ -213,11 +329,12 @@ export function useProjectWorkspace(options: ProjectWorkspaceOptions = {}) {
     return () => {
       cancelled = true;
     };
-  }, [scanActiveFolder]);
+  }, [desktopAPI, scanActiveFolder]);
 
   // Continuous live polling for QE output files in the active local project folder
   useEffect(() => {
-    if (!activeProject?.dirHandle || !isLiveWatching) return;
+    const hasTarget = isDesktop ? !!activeProject?.fullPath : !!activeProject?.dirHandle;
+    if (!hasTarget || !isLiveWatching) return;
     if (permissionState !== 'granted' && permissionState !== 'readonly') return;
 
     const poll = () => {
@@ -226,7 +343,7 @@ export function useProjectWorkspace(options: ProjectWorkspaceOptions = {}) {
       }
     };
 
-    const intervalId = window.setInterval(poll, 2000);
+    const intervalId = window.setInterval(poll, isDesktop ? 1500 : 2000);
     const onVisibility = () => {
       if (document.visibilityState === 'visible') {
         scanActiveFolder({ silent: true });
@@ -244,9 +361,181 @@ export function useProjectWorkspace(options: ProjectWorkspaceOptions = {}) {
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('focus', onFocus);
     };
-  }, [activeProject?.dirHandle, isLiveWatching, permissionState, scanActiveFolder]);
+  }, [isDesktop, activeProject?.fullPath, activeProject?.dirHandle, isLiveWatching, permissionState, scanActiveFolder]);
 
-  // Helper to activate a directory handle as a project
+  // Helper: activate a native desktop folder path
+  const activateDesktopPathProject = useCallback(
+    async (
+      dirPath: string,
+      meta: { name: string; formula?: string; calculation?: string },
+      loadContents: boolean
+    ): Promise<StoredProjectEntry> => {
+      const existingList = loadDesktopProjectsFromStorage();
+      const existing = existingList.find((p) => p.fullPath === dirPath);
+      const entry: StoredProjectEntry = {
+        id: existing?.id || `desk_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        name: meta.name,
+        fullPath: dirPath,
+        formula: meta.formula ?? existing?.formula,
+        calculation: meta.calculation ?? existing?.calculation,
+        lastOpened: Date.now(),
+        dirHandle: null,
+      };
+      const updatedList = [entry, ...existingList.filter((p) => p.id !== entry.id && p.fullPath !== dirPath)].slice(0, 12);
+      saveDesktopProjectsToStorage(updatedList, entry.id);
+
+      setRecentProjects(updatedList);
+      setActiveProject(entry);
+      setFallbackFolderName(null);
+      activeDesktopPathRef.current = dirPath;
+      setPermissionState('granted');
+
+      filesByPathRef.current = new Map();
+      parseCacheRef.current = new Map();
+      setFolderFiles([]);
+      setParsedMap(new Map());
+      setSelectedFilePath('');
+
+      if (loadContents && desktopAPI) {
+        const readRes = await desktopAPI.readProjectDir(dirPath);
+        let loaded: LoadedLocalProject = { structure: null, params: null };
+        if (readRes.ok && readRes.projectJson) {
+          try {
+            const data = JSON.parse(readRes.projectJson);
+            loaded = {
+              structure: data?.structure?.atoms?.length > 0 ? data.structure : null,
+              params: data?.params?.control && data?.params?.system ? data.params : null,
+              sourceFile: 'seal_project.json',
+              meta: { calculation: data.calculation, prefix: data.prefix, formula: data.formula, savedAt: data.savedAt },
+            };
+          } catch {}
+        } else if (readRes.ok && readRes.structureFile) {
+          const parsed = tryLocalParse(readRes.structureFile.content, readRes.structureFile.name);
+          if (parsed && parsed.atoms.length > 0) {
+            loaded = { structure: parsed, params: null, sourceFile: readRes.structureFile.name, meta: { formula: parsed.formula } };
+          }
+        }
+        if (loaded.structure || loaded.params) {
+          const enriched: StoredProjectEntry = {
+            ...entry,
+            formula: loaded.meta?.formula || loaded.structure?.formula || entry.formula,
+            calculation: loaded.meta?.calculation || loaded.params?.control?.calculation || entry.calculation,
+          };
+          const refreshed = [enriched, ...updatedList.filter((p) => p.id !== enriched.id)];
+          saveDesktopProjectsToStorage(refreshed, enriched.id);
+          setRecentProjects(refreshed);
+          setActiveProject(enriched);
+          onProjectLoadedRef.current?.(loaded, enriched);
+        }
+      }
+
+      await scanActiveFolder({ forceFull: true, pathOverride: dirPath });
+      return entry;
+    },
+    [desktopAPI, scanActiveFolder]
+  );
+
+  // Helper: write complete project files to a desktop path
+  const writeDesktopProjectFiles = useCallback(
+    async (
+      dirPath: string,
+      folderName: string,
+      structure: CrystalStructure,
+      params: QEParams,
+      execOpts?: { mpiCores?: number; ompThreads?: number; pwPath?: string; mpiExecutable?: string }
+    ) => {
+      if (!desktopAPI) return null;
+      const prefix = params?.control?.prefix || structure.formula || 'pwscf';
+      const calculation = params?.control?.calculation || 'scf';
+      const inputFileName = `${calculation}.${prefix}.in`;
+      const mpiCores = execOpts?.mpiCores ?? 4;
+      const ompThreads = execOpts?.ompThreads ?? 2;
+      const pwPath = execOpts?.pwPath?.trim() || 'pw.x';
+      const mpiExecutable = execOpts?.mpiExecutable?.trim() || 'mpirun';
+
+      const updatedParams: QEParams = {
+        ...params,
+        control: {
+          ...params.control,
+          calculation: calculation as any,
+          outdir: './',
+          prefix,
+        },
+      };
+
+      const inputContent = generateQEInput(structure, updatedParams);
+      const ppContent = generatePPInput(updatedParams);
+      const phContent = generatePHInput(updatedParams);
+
+      const bashScript = `#!/bin/bash
+export OMP_NUM_THREADS=${ompThreads}
+${mpiExecutable} -np ${mpiCores} ${pwPath} -in ${inputFileName} > ${calculation}.${prefix}.out
+`;
+      const batScript = `@echo off
+set OMP_NUM_THREADS=${ompThreads}
+${mpiExecutable === 'mpirun' ? 'mpiexec' : mpiExecutable} -n ${mpiCores} ${pwPath} -in ${inputFileName} > ${calculation}.${prefix}.out
+pause
+`;
+      const projectJson = JSON.stringify(
+        {
+          app: 'SEAL Quantum ESPRESSO Studio',
+          version: '1.2',
+          savedAt: new Date().toISOString(),
+          projectFolder: folderName,
+          fullPath: dirPath,
+          calculation,
+          prefix,
+          outdir: './',
+          formula: structure.formula || prefix,
+          structure,
+          params: updatedParams,
+          inputFileName,
+        },
+        null,
+        2
+      );
+
+      const filesToWrite: { relativePath: string; content: string }[] = [
+        { relativePath: inputFileName, content: inputContent },
+        { relativePath: 'pw.in', content: inputContent },
+        { relativePath: 'pp.in', content: ppContent },
+        { relativePath: 'ph.in', content: phContent },
+        { relativePath: 'run_mpi.sh', content: bashScript },
+        { relativePath: 'run_qe.bat', content: batScript },
+        { relativePath: 'seal_project.json', content: projectJson },
+      ];
+
+      if (params?.system?.convergence_test?.enabled) {
+        const convFiles = generateConvergenceInputs(structure, updatedParams);
+        for (const cf of convFiles) {
+          filesToWrite.push({ relativePath: `convergence_tests/${cf.filename}`, content: cf.content });
+        }
+        if (convFiles.length > 0) {
+          filesToWrite.push({
+            relativePath: 'convergence_tests/run_convergence.sh',
+            content: generateConvergenceBatchScript(convFiles, { pwPath, mpiCores, mpiExecutable }),
+          });
+        }
+      }
+
+      const writeRes = await desktopAPI.writeFiles(dirPath, filesToWrite);
+      if (!writeRes.ok) {
+        throw new Error(writeRes.error || 'Failed to write project files');
+      }
+
+      const pseudoNames = Object.values(updatedParams.atomic_species || {})
+        .map((sp) => sp.pseudo)
+        .filter(Boolean);
+      if (pseudoNames.length > 0) {
+        await desktopAPI.copyPseudopotentials(dirPath, pseudoNames);
+      }
+
+      return { inputFileName, updatedParams };
+    },
+    [desktopAPI]
+  );
+
+  // Helper to activate a browser directory handle as a project
   const activateDirectoryProject = useCallback(
     async (
       dirHandle: any,
@@ -275,7 +564,6 @@ export function useProjectWorkspace(options: ProjectWorkspaceOptions = {}) {
       const rwPerm = await queryDirectoryPermission(dirHandle, 'readwrite');
       setPermissionState(rwPerm === 'granted' ? 'granted' : 'readonly');
 
-      // Reset file cache for the newly active project folder
       filesByPathRef.current = new Map();
       parseCacheRef.current = new Map();
       setFolderFiles([]);
@@ -303,11 +591,19 @@ export function useProjectWorkspace(options: ProjectWorkspaceOptions = {}) {
     [recentProjects, scanActiveFolder]
   );
 
-  /**
-   * Open an existing local folder on PC for a project (read & write).
-   * Automatically loads seal_project.json / input structure if present and starts live output watching.
-   */
   const openLocalProjectFolder = useCallback(async (): Promise<boolean> => {
+    if (desktopAPI) {
+      const res = await desktopAPI.pickDirectory({ title: 'Open Quantum ESPRESSO Project Folder' });
+      if (res.canceled || !res.path) return true;
+      const entry = await activateDesktopPathProject(res.path, { name: res.name || res.path }, true);
+      onNotifyRef.current?.({
+        message: `Project folder opened: ${entry.name}`,
+        detail: `${entry.fullPath} — native Read/Write & live .out monitoring active.`,
+        type: 'success',
+      });
+      return true;
+    }
+
     if (!isFileSystemAccessSupported()) {
       return false;
     }
@@ -318,7 +614,7 @@ export function useProjectWorkspace(options: ProjectWorkspaceOptions = {}) {
       });
       if (!dirHandle) return false;
 
-      let hasWrite = await getWritePermission(dirHandle);
+      const hasWrite = await getWritePermission(dirHandle);
       if (!hasWrite) {
         const hasRead = await getReadPermission(dirHandle);
         if (!hasRead) {
@@ -348,12 +644,8 @@ export function useProjectWorkspace(options: ProjectWorkspaceOptions = {}) {
       }
       return false;
     }
-  }, [activateDirectoryProject]);
+  }, [desktopAPI, activateDesktopPathProject, activateDirectoryProject]);
 
-  /**
-   * Create a new per-project local folder inside a user-selected parent directory,
-   * write all QE input files, and start live output watching.
-   */
   const createNewProjectFolder = useCallback(
     async (
       structure: CrystalStructure,
@@ -365,12 +657,50 @@ export function useProjectWorkspace(options: ProjectWorkspaceOptions = {}) {
       updatedParams?: QEParams;
       folderPath?: string;
     }> => {
-      if (!isFileSystemAccessSupported()) {
-        return { success: false };
-      }
       const prefix = params?.control?.prefix || structure.formula || 'pwscf';
       const calculation = params?.control?.calculation || 'scf';
       const targetFolderName = `qe_${prefix}_${calculation}`;
+
+      if (desktopAPI) {
+        const pick = await desktopAPI.pickDirectory({ title: 'Select Parent Directory for New QE Project Folder' });
+        if (pick.canceled || !pick.path) return { success: true };
+
+        const created = await desktopAPI.createProjectFolder(pick.path, targetFolderName);
+        if (!created.ok || !created.path) {
+          onNotifyRef.current?.({
+            message: 'Could not create project folder',
+            detail: created.error,
+            type: 'error',
+          });
+          return { success: false };
+        }
+
+        const saveRes = await writeDesktopProjectFiles(created.path, targetFolderName, structure, params, execOpts);
+        if (!saveRes) return { success: false };
+
+        const entry = await activateDesktopPathProject(
+          created.path,
+          { name: targetFolderName, formula: structure.formula || prefix, calculation },
+          false
+        );
+
+        onNotifyRef.current?.({
+          message: 'Project folder created!',
+          detail: `Saved ${saveRes.inputFileName}, scripts & pseudopotentials in ${entry.fullPath}`,
+          type: 'success',
+        });
+
+        return {
+          success: true,
+          inputFileName: saveRes.inputFileName,
+          updatedParams: saveRes.updatedParams,
+          folderPath: entry.fullPath,
+        };
+      }
+
+      if (!isFileSystemAccessSupported()) {
+        return { success: false };
+      }
 
       try {
         const chosenParentDir = await (window as any).showDirectoryPicker({
@@ -434,16 +764,29 @@ export function useProjectWorkspace(options: ProjectWorkspaceOptions = {}) {
         return { success: false };
       }
     },
-    [activateDirectoryProject]
+    [desktopAPI, writeDesktopProjectFiles, activateDesktopPathProject, activateDirectoryProject]
   );
 
-  /**
-   * Switch to another project's local folder from the recent projects registry.
-   */
   const switchToRecentProject = useCallback(
     async (projectId: string): Promise<boolean> => {
       const target = recentProjects.find((p) => p.id === projectId);
-      if (!target || !target.dirHandle) return false;
+      if (!target) return false;
+
+      if (desktopAPI) {
+        await activateDesktopPathProject(
+          target.fullPath,
+          { name: target.name, formula: target.formula, calculation: target.calculation },
+          true
+        );
+        onNotifyRef.current?.({
+          message: `Switched to project "${target.name}"`,
+          detail: target.fullPath,
+          type: 'info',
+        });
+        return true;
+      }
+
+      if (!target.dirHandle) return false;
 
       const hasWrite = await getWritePermission(target.dirHandle);
       const hasRead = hasWrite || (await getReadPermission(target.dirHandle));
@@ -474,13 +817,16 @@ export function useProjectWorkspace(options: ProjectWorkspaceOptions = {}) {
       });
       return true;
     },
-    [recentProjects, activateDirectoryProject]
+    [desktopAPI, recentProjects, activateDesktopPathProject, activateDirectoryProject]
   );
 
-  /**
-   * Re-request browser permission for the active persisted folder handle after reload.
-   */
   const reconnectActiveFolder = useCallback(async (): Promise<boolean> => {
+    if (desktopAPI && activeProject?.fullPath) {
+      setPermissionState('granted');
+      await scanActiveFolder({ forceFull: true, pathOverride: activeProject.fullPath });
+      return true;
+    }
+
     if (!activeProject?.dirHandle) {
       return await openLocalProjectFolder();
     }
@@ -508,17 +854,51 @@ export function useProjectWorkspace(options: ProjectWorkspaceOptions = {}) {
       type: 'success',
     });
     return true;
-  }, [activeProject, openLocalProjectFolder, scanActiveFolder]);
+  }, [desktopAPI, activeProject, openLocalProjectFolder, scanActiveFolder]);
 
-  /**
-   * Save current structure & QE inputs into the active project folder.
-   */
   const saveToActiveProject = useCallback(
     async (
       structure: CrystalStructure,
       params: QEParams,
       opts?: { silent?: boolean; mpiCores?: number; ompThreads?: number; pwPath?: string; mpiExecutable?: string }
     ): Promise<{ saved: boolean; updatedParams?: QEParams; inputFileName?: string }> => {
+      if (desktopAPI && activeProject?.fullPath) {
+        try {
+          const saveRes = await writeDesktopProjectFiles(
+            activeProject.fullPath,
+            activeProject.name,
+            structure,
+            params,
+            opts
+          );
+          if (!saveRes) return { saved: false };
+
+          const updatedEntry: StoredProjectEntry = {
+            ...activeProject,
+            formula: structure.formula || params?.control?.prefix || 'pwscf',
+            calculation: params?.control?.calculation || 'scf',
+            lastOpened: Date.now(),
+          };
+          const list = loadDesktopProjectsFromStorage();
+          const updatedList = [updatedEntry, ...list.filter((p) => p.id !== updatedEntry.id)].slice(0, 12);
+          saveDesktopProjectsToStorage(updatedList, updatedEntry.id);
+          setRecentProjects(updatedList);
+          setActiveProject(updatedEntry);
+
+          if (!opts?.silent) {
+            onNotifyRef.current?.({
+              message: 'Project synced to local folder!',
+              detail: `Updated ${saveRes.inputFileName} & scripts in ${activeProject.fullPath}`,
+              type: 'success',
+            });
+          }
+          return { saved: true, updatedParams: saveRes.updatedParams, inputFileName: saveRes.inputFileName };
+        } catch (err: any) {
+          console.warn('Desktop save failed:', err);
+          return { saved: false };
+        }
+      }
+
       if (!activeProject?.dirHandle) {
         return { saved: false };
       }
@@ -573,14 +953,21 @@ export function useProjectWorkspace(options: ProjectWorkspaceOptions = {}) {
         return { saved: false };
       }
     },
-    [activeProject]
+    [desktopAPI, activeProject, writeDesktopProjectFiles]
   );
 
-  /**
-   * Write a generated output or auxiliary file into the active local folder and refresh immediately.
-   */
   const writeOutputFileToActiveProject = useCallback(
     async (fileName: string, content: string): Promise<boolean> => {
+      if (desktopAPI && activeProject?.fullPath) {
+        const res = await desktopAPI.writeFiles(activeProject.fullPath, [
+          { relativePath: fileName, content },
+        ]);
+        if (res.ok) {
+          await scanActiveFolder({ silent: true });
+        }
+        return res.ok;
+      }
+
       if (!activeProject?.dirHandle) return false;
       const ok = await writeFileToDirectory(activeProject.dirHandle, fileName, content);
       if (ok) {
@@ -588,28 +975,46 @@ export function useProjectWorkspace(options: ProjectWorkspaceOptions = {}) {
       }
       return ok;
     },
-    [activeProject, scanActiveFolder]
+    [desktopAPI, activeProject, scanActiveFolder]
   );
 
-  const unlinkProject = useCallback(async (projectId: string) => {
-    const updated = await removeRecentProject(projectId);
-    setRecentProjects(updated);
-    if (activeProject?.id === projectId) {
-      setActiveProject(null);
-      activeHandleRef.current = null;
-      setPermissionState('none');
-      filesByPathRef.current = new Map();
-      parseCacheRef.current = new Map();
-      setFolderFiles([]);
-      setParsedMap(new Map());
-      setSelectedFilePath('');
-      await setActiveProjectId(null);
-    }
-  }, [activeProject]);
+  const unlinkProject = useCallback(
+    async (projectId: string) => {
+      if (desktopAPI) {
+        const updated = loadDesktopProjectsFromStorage().filter((p) => p.id !== projectId);
+        const nextActiveId = activeProject?.id === projectId ? null : activeProject?.id ?? null;
+        saveDesktopProjectsToStorage(updated, nextActiveId);
+        setRecentProjects(updated);
+        if (activeProject?.id === projectId) {
+          setActiveProject(null);
+          activeDesktopPathRef.current = null;
+          setPermissionState('none');
+          filesByPathRef.current = new Map();
+          parseCacheRef.current = new Map();
+          setFolderFiles([]);
+          setParsedMap(new Map());
+          setSelectedFilePath('');
+        }
+        return;
+      }
 
-  /**
-   * Fallback: load files from <input webkitdirectory> for browsers without File System Access API
-   */
+      const updated = await removeRecentProject(projectId);
+      setRecentProjects(updated);
+      if (activeProject?.id === projectId) {
+        setActiveProject(null);
+        activeHandleRef.current = null;
+        setPermissionState('none');
+        filesByPathRef.current = new Map();
+        parseCacheRef.current = new Map();
+        setFolderFiles([]);
+        setParsedMap(new Map());
+        setSelectedFilePath('');
+        await setActiveProjectId(null);
+      }
+    },
+    [desktopAPI, activeProject]
+  );
+
   const loadFallbackFolderFiles = useCallback(
     async (fileList: FileList) => {
       if (!fileList || fileList.length === 0) return;
@@ -661,9 +1066,6 @@ export function useProjectWorkspace(options: ProjectWorkspaceOptions = {}) {
     [rebuildParsedMap]
   );
 
-  /**
-   * Manually add individual .out files (or synthetic run output) into the Results file list
-   */
   const addManualOutFiles = useCallback(
     (entries: LocalOutFileEntry[], selectFirst = true) => {
       if (!entries.length) return;
@@ -686,6 +1088,7 @@ export function useProjectWorkspace(options: ProjectWorkspaceOptions = {}) {
   const activeFolderLabel = activeProject?.fullPath || fallbackFolderName || null;
 
   return {
+    isDesktop,
     recentProjects,
     activeProject,
     activeFolderLabel,

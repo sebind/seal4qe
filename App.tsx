@@ -21,12 +21,13 @@ import {
   StoredProjectEntry,
 } from './utils/nativeFileSystem';
 import { useProjectWorkspace } from './hooks/useProjectWorkspace';
+import { WINDOWS_INSTALLER_RELEASE_URL } from './utils/desktopBridge';
 import {
   FileUp, FileCode, Loader2, Box,
   SlidersHorizontal, X, Eye, Settings, Compass,
   BarChart3, Play, Save, FolderOpen, FolderPlus, FolderCheck,
   CheckCircle2, HardDrive, ExternalLink, ChevronDown, Radio,
-  RefreshCw, Trash2, AlertCircle
+  RefreshCw, Trash2, AlertCircle, MonitorDown
 } from 'lucide-react';
 
 // Preset sample structures for instant 1-click loading
@@ -694,45 +695,64 @@ const App: React.FC = () => {
     onFallbackFolderFiles: workspace.loadFallbackFolderFiles,
     onManualOutFiles: workspace.addManualOutFiles,
     onWriteOutputFile: workspace.writeOutputFileToActiveProject,
+    isDesktop: workspace.isDesktop,
+    onEnsureProjectSavedForRun: async (execOpts?: {
+      mpiCores?: number;
+      ompThreads?: number;
+      pwPath?: string;
+      mpiExecutable?: string;
+    }) => {
+      const activeStructure = structure || PRESET_STRUCTURES['si'].structure;
+      if (!structure) setStructure(activeStructure);
+      if (workspace.activeProject) {
+        const res = await workspace.saveToActiveProject(activeStructure, params, {
+          silent: true,
+          ...execOpts,
+        });
+        if (res.updatedParams) setParams(res.updatedParams);
+        return workspace.activeProject.fullPath;
+      }
+      const created = await workspace.createNewProjectFolder(activeStructure, params, execOpts);
+      if (created.updatedParams) setParams(created.updatedParams);
+      return created.folderPath || null;
+    },
   };
 
   return (
     <div className="flex flex-col h-screen h-[100dvh] w-full bg-primary-dark text-slate-900 font-sans overflow-hidden">
-      {/* Top Header */}
-      <header className="h-14 md:h-16 flex-none border-b border-slate-200/80 bg-white flex items-center justify-between px-2.5 sm:px-3 md:px-0 z-30 shadow-sm relative">
-        {/* Desktop Brand Section */}
-        <div
-          className={`hidden md:flex items-center gap-3 px-4 h-full border-r border-slate-200 transition-all duration-300 ${
-            isLeftPanelOpen ? 'w-56 lg:w-64 xl:w-72 2xl:w-80 flex-shrink-0' : 'w-auto'
-          }`}
-        >
-          <div className="w-8 h-8 md:w-9 md:h-9 bg-teal-600 rounded-lg flex items-center justify-center text-white font-bold text-lg md:text-xl shadow-md shadow-teal-600/20 shrink-0">
-            S
-          </div>
-          <div className="min-w-0">
-            <h1 className="font-extrabold text-base lg:text-lg tracking-tight text-slate-900 leading-none">
-              Seal
-            </h1>
-            {isLeftPanelOpen && (
-              <span className="text-[10px] text-slate-500 font-medium truncate block mt-0.5">
+      {/* Top Header - Fixed left Brand + Model/Settings group (zero overlap with left panel) */}
+      <header className="h-14 md:h-16 flex-none border-b border-slate-200/80 bg-white flex items-center justify-between gap-2 px-2.5 sm:px-3 md:px-4 z-30 shadow-sm relative">
+        {/* Left Zone: Compact Brand + Model/Settings Toolbar Toggle (Never overlaps left panel) */}
+        <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
+            <div className="w-7 h-7 sm:w-8 sm:h-8 md:w-9 md:h-9 bg-teal-600 rounded-lg flex items-center justify-center text-white font-bold text-sm sm:text-base md:text-lg shadow-md shadow-teal-600/20 shrink-0">
+              S
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5">
+                <h1 className="font-extrabold text-sm sm:text-base lg:text-lg tracking-tight text-slate-900 leading-none">
+                  Seal
+                </h1>
+                {workspace.isDesktop && (
+                  <span className="hidden sm:inline text-[9px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-teal-50 text-teal-700 border border-teal-200">
+                    Desktop
+                  </span>
+                )}
+              </div>
+              <span className="hidden xl:block text-[10px] text-slate-500 font-medium leading-none mt-0.5">
                 Quantum ESPRESSO Studio
               </span>
-            )}
+            </div>
           </div>
-        </div>
 
-        {/* Mobile Brand Section */}
-        <div className="flex md:hidden items-center gap-1.5 shrink-0">
-          <div className="w-7 h-7 sm:w-8 sm:h-8 bg-teal-600 rounded-lg flex items-center justify-center text-white font-bold text-sm sm:text-base shadow-md shadow-teal-600/20">
-            S
-          </div>
-          <span className="font-extrabold text-sm sm:text-base tracking-tight text-slate-900">Seal</span>
-        </div>
+          <div className="h-6 w-px bg-slate-200 hidden md:block shrink-0" />
 
-        {/* Header Controls & Actions */}
-        <div className="flex-1 flex items-center justify-end gap-1.5 sm:gap-2 md:gap-2.5 pl-2 pr-0.5 md:px-4 lg:px-6 overflow-x-auto custom-scrollbar">
-          {/* Group 1: Left Panel Controls (Desktop) */}
-          <div className="hidden md:flex items-center gap-1.5 shrink-0">
+          {/* Desktop Model & Settings Segmented Toggle — anchored cleanly in the top toolbar */}
+          <div
+            className="hidden md:flex items-center p-0.5 bg-slate-100 rounded-lg border border-slate-200 shrink-0"
+            role="group"
+            aria-label="Left workspace panel"
+          >
             <button
               onClick={() => {
                 if (isLeftPanelOpen && activeLeftTab === 'model') {
@@ -742,15 +762,15 @@ const App: React.FC = () => {
                   setActiveLeftTab('model');
                 }
               }}
-              className={`h-9 flex items-center gap-1.5 px-2.5 lg:px-3 rounded-lg text-xs font-semibold transition-all border cursor-pointer ${
+              className={`h-8 flex items-center gap-1.5 px-2.5 rounded-md text-xs font-semibold transition-all cursor-pointer ${
                 isLeftPanelOpen && activeLeftTab === 'model'
-                  ? 'bg-teal-50 border-teal-500/50 text-teal-700 shadow-xs ring-1 ring-teal-500/20'
-                  : 'bg-slate-100 hover:bg-slate-200/80 border-slate-200 text-slate-700'
+                  ? 'bg-white text-teal-700 shadow-xs ring-1 ring-slate-200/80 font-bold'
+                  : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/50'
               }`}
               title="Toggle Structure Modelling Panel"
             >
-              <Compass size={15} className="text-teal-600 shrink-0" />
-              <span className="hidden lg:inline">Model</span>
+              <Compass size={14} className="text-teal-600 shrink-0" />
+              <span>Model</span>
             </button>
 
             <button
@@ -762,19 +782,22 @@ const App: React.FC = () => {
                   setActiveLeftTab('settings');
                 }
               }}
-              className={`h-9 flex items-center gap-1.5 px-2.5 lg:px-3 rounded-lg text-xs font-semibold transition-all border cursor-pointer ${
+              className={`h-8 flex items-center gap-1.5 px-2.5 rounded-md text-xs font-semibold transition-all cursor-pointer ${
                 isLeftPanelOpen && activeLeftTab === 'settings'
-                  ? 'bg-teal-50 border-teal-500/50 text-teal-700 shadow-xs ring-1 ring-teal-500/20'
-                  : 'bg-slate-100 hover:bg-slate-200/80 border-slate-200 text-slate-700'
+                  ? 'bg-white text-teal-700 shadow-xs ring-1 ring-slate-200/80 font-bold'
+                  : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/50'
               }`}
-              title="Toggle Configuration Panel"
+              title="Toggle QE Settings & Configuration Panel"
             >
-              <SlidersHorizontal size={15} className="text-teal-600 shrink-0" />
-              <span className="hidden lg:inline">Settings</span>
+              <SlidersHorizontal size={14} className="text-teal-600 shrink-0" />
+              <span>Settings</span>
             </button>
           </div>
+        </div>
 
-          <div className="h-5 w-px bg-slate-200 hidden md:block shrink-0" />
+        {/* Right Zone: Scroll-safe flex container (ml-auto inside justify-start never clips left items) */}
+        <div className="flex-1 min-w-0 flex items-center overflow-x-auto custom-scrollbar">
+          <div className="ml-auto flex items-center gap-1.5 sm:gap-2 shrink-0 py-0.5">
 
           {/* Group 2: Structure Source */}
           <div className="flex items-center gap-1.5 shrink-0">
@@ -934,6 +957,20 @@ const App: React.FC = () => {
               <Save size={14} className="text-teal-600 shrink-0" />
               <span className="hidden lg:inline">Save</span>
             </button>
+
+            {/* Download Windows Desktop App CTA (shown only in Web Browser mode) */}
+            {!workspace.isDesktop && (
+              <a
+                href={WINDOWS_INSTALLER_RELEASE_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="hidden xl:flex h-9 items-center gap-1.5 px-2.5 rounded-lg text-xs font-semibold transition-all border bg-slate-900 hover:bg-slate-800 border-slate-900 text-white shadow-xs shrink-0"
+                title="Download Seal Desktop for Windows (.exe) to execute Quantum ESPRESSO directly from the command line"
+              >
+                <MonitorDown size={14} className="text-teal-400 shrink-0" />
+                <span>Windows App</span>
+              </a>
+            )}
           </div>
 
           {errorMsg && (
@@ -946,6 +983,7 @@ const App: React.FC = () => {
               </button>
             </div>
           )}
+          </div>
         </div>
 
         {/* Per-Project Local Folder Workspace Popover */}
